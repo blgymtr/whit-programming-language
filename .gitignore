@@ -1,0 +1,8 @@
+/target
+*.exe
+*.obj
+*.pdb
+*.o
+*.out
+*.wasm
+.whit-cache/

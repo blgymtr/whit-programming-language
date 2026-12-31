@@ -1,0 +1,15 @@
+[package]
+name = "whit"
+version = "0.1.0"
+edition = "2024"
+description = "Whit programming language compiler — single-binary zero-install native compiler with attenuable capabilities and reference IR oracle."
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
