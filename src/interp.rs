@@ -554,7 +554,7 @@ impl<'a> Vm<'a> {
             .slots
             .get(slot_id as usize)
             .ok_or_else(|| format!("{op_name}: invalid slot s{slot_id}"))?;
-        if require_aligned && offset % 8 != 0 {
+        if require_aligned && !offset.is_multiple_of(8) {
             return Err(format!(
                 "{op_name}: unaligned access at slot s{slot_id} offset {offset}"
             ));
@@ -582,7 +582,7 @@ impl<'a> Vm<'a> {
             .slots
             .get_mut(slot_id as usize)
             .ok_or_else(|| format!("{op_name}: invalid slot s{slot_id}"))?;
-        if offset % 8 != 0 {
+        if !offset.is_multiple_of(8) {
             return Err(format!(
                 "{op_name}: unaligned access at slot s{slot_id} offset {offset}"
             ));
@@ -654,7 +654,7 @@ impl<'a> Vm<'a> {
     }
 
     fn mem_copy(&mut self, dst_addr: u64, src_addr: u64, size_bytes: u32) -> Result<(), String> {
-        if size_bytes == 0 || size_bytes % 8 != 0 {
+        if size_bytes == 0 || !size_bytes.is_multiple_of(8) {
             return Err(format!(
                 "MemCopy: size_bytes must be a non-zero multiple of 8, got {size_bytes}"
             ));

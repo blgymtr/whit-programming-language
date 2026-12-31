@@ -297,3 +297,32 @@ fn h1_r_mixed_unary_and_parens_hits_unified_depth_limit() {
     let errs = parse(&toks).unwrap_err();
     assert!(errs.iter().any(|d| d.code == "E0095"));
 }
+
+#[test]
+fn spec_m3_r2_parens_newline_after_if() {
+    let prog = parse_ok(
+        r#"
+fn main() -> i64 {
+    let a = (if
+        true
+        { 1 }
+        else
+        { 2 })
+    let b = (if
+        false { 1 } else
+        if
+        true
+        { 2 }
+        else
+        { 3 })
+    a + b
+}
+"#,
+    );
+    assert_eq!(prog.items.len(), 1);
+
+    // Outside parentheses, a block's `{` must stay on the same line as its header.
+    let bad = "fn main() -> i64 {\n    if true\n    { 1 } else { 2 }\n}\n";
+    let toks = lex(bad).unwrap();
+    assert!(parse(&toks).is_err());
+}

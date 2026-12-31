@@ -26,6 +26,7 @@
 //! | `E0118` | struct contains itself |
 //! | `E0119` | function named like a built-in function |
 //! | `E0120` | struct larger than `MAX_STRUCT_SIZE` |
+//! | `E0121` | expression nesting depth limit exceeded |
 
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
@@ -692,6 +693,8 @@ struct CallStart {
     locals: usize,
 }
 
+const MAX_SEMA_DEPTH: usize = 128;
+
 struct FnChecker<'c> {
     cx: &'c mut Checker,
     ret: Ty,
@@ -703,6 +706,7 @@ struct FnChecker<'c> {
     mentions: Vec<Mention>,
     /// Number of assignments checked so far.
     assignments: usize,
+    expr_depth: usize,
 }
 
 impl<'c> FnChecker<'c> {
@@ -721,6 +725,7 @@ impl<'c> FnChecker<'c> {
             loops: Vec::new(),
             mentions: Vec::new(),
             assignments: 0,
+            expr_depth: 0,
         }
     }
 
@@ -1229,6 +1234,21 @@ impl<'c> FnChecker<'c> {
 
     /// `hint` is the type the context would like; it only decides the type of integer literals.
     fn check_expr(&mut self, e: &Expr, hint: Option<Ty>, how: Use) -> TExpr {
+        if self.expr_depth >= MAX_SEMA_DEPTH {
+            self.cx.error(
+                "E0121",
+                format!("expression nesting depth limit ({MAX_SEMA_DEPTH}) exceeded"),
+                e.span,
+            );
+            return error_expr();
+        }
+        self.expr_depth += 1;
+        let res = self.check_expr_inner(e, hint, how);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn check_expr_inner(&mut self, e: &Expr, hint: Option<Ty>, how: Use) -> TExpr {
         let (ty, kind) = match &e.kind {
             ExprKind::IntLit(v) => {
                 let ty = if hint == Some(Ty::U64) { Ty::U64 } else { Ty::I64 };

@@ -394,7 +394,7 @@ impl Encoder {
                 self.bytes(&[0x85, 0x04, 0x24]); // test [rsp], eax
                 self.alu_imm(false, 5, R10, 1);
                 self.jcc(NOT_EQUAL, page);
-                if size % 4096 != 0 {
+                if !size.is_multiple_of(4096) {
                     self.alu_imm(true, 5, Rsp, (size % 4096) as i32);
                     self.bytes(&[0x85, 0x04, 0x24]);
                 }
@@ -1036,7 +1036,7 @@ impl Runtime {
         code.test(R9);
         code.jcc(EQUAL, bounds);
         code.load8(Rax, R8, 0);
-        for forbidden in [b'\\', b'/'] {
+        for forbidden in *b"\\/" {
             code.bytes(&[0x3c, forbidden]); // cmp al, imm8
             code.jcc(EQUAL, scope_error);
         }

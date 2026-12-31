@@ -976,3 +976,121 @@ fn e2e_cli_audit_h4_m1_r_sentinel_collision_and_long_temp_safety() {
     assert_eq!(doc.get("trapped").and_then(JsonVal::as_i128), Some(101));
     assert_eq!(fs::read_to_string(&bystander).unwrap(), "do not delete");
 }
+
+#[test]
+fn e2e_cli_audit_h1_r2_right_recursive_precedence_no_crash() {
+    let dir = TestDir::new();
+    let n = 60usize;
+    let mut expr = String::new();
+    for _ in 0..n {
+        expr.push_str("false || true && 1 == 1 | 2 ^ 3 & 4 << 5 + 6 * f(");
+    }
+    expr.push_str("true");
+    for _ in 0..n {
+        expr.push(')');
+    }
+    let src = format!("fn f(x: bool) -> i64 {{ 1 }}\nfn main() {{ let x = {expr}\n }}\n");
+    let p = dir.write_file("right_prec_60.whit", &src);
+    let ps = p.to_str().unwrap();
+
+    for subcmd in ["check", "build"] {
+        let res = run_whit(&[subcmd, ps, "--json"]);
+        assert_eq!(
+            res.code, 1,
+            "subcmd={subcmd} must return clean diagnostic exit 1, not crash"
+        );
+        let doc = must_parse_json(&res.stdout);
+        assert_eq!(doc.get("ok").and_then(JsonVal::as_bool), Some(false));
+        let diags = doc.get("diagnostics").and_then(JsonVal::as_array).unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| matches!(d.get("code").and_then(JsonVal::as_str), Some("E0095" | "E0121"))),
+            "expected E0095 or E0121, got: {}",
+            res.stdout
+        );
+    }
+}
+
+#[test]
+fn e2e_cli_audit_m1_r2_long_temp_native_run_and_trap_probe() {
+    let dir = TestDir::new();
+    let ret101 = dir.write_file("ret101.whit", "fn main() -> i64 { 101 }\n");
+    let ret0 = dir.write_file("ret0.whit", "fn main() -> i64 { 0 }\n");
+    let div0 = dir.write_file("div0.whit", "fn main() -> i64 { let z = 0; 1 / z }\n");
+    let exe = env!("CARGO_BIN_EXE_whit");
+
+    // Create a deep TEMP directory whose path length exceeds 210 characters so that naive
+    // TempExe/TempFlag paths would approach or exceed MAX_PATH unless both share short-path root.
+    let mut long_tmp = dir.path.clone();
+    while long_tmp.to_string_lossy().len() < 210 {
+        long_tmp.push("long_temp_segment_1234567890");
+    }
+    fs::create_dir_all(&long_tmp).unwrap();
+
+    // 1. Normal return 101 under long TEMP -> ok:true, exit_code:101, trapped:null
+    let out1 = Command::new(exe)
+        .args(["run", ret101.to_str().unwrap(), "--engine", "native", "--json"])
+        .env("TEMP", &long_tmp)
+        .env("TMP", &long_tmp)
+        .output()
+        .expect("spawn whit");
+    assert_eq!(
+        out1.status.code(),
+        Some(101),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let d1 = must_parse_json(&String::from_utf8_lossy(&out1.stdout));
+    assert_eq!(d1.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(d1.get("exit_code").and_then(JsonVal::as_i128), Some(101));
+    assert!(matches!(d1.get("trapped"), Some(JsonVal::Null)));
+
+    // 2. Normal return 0 under long TEMP -> ok:true, exit_code:0, trapped:null
+    let out2 = Command::new(exe)
+        .args(["run", ret0.to_str().unwrap(), "--engine", "native", "--json"])
+        .env("TEMP", &long_tmp)
+        .env("TMP", &long_tmp)
+        .output()
+        .expect("spawn whit");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let d2 = must_parse_json(&String::from_utf8_lossy(&out2.stdout));
+    assert_eq!(d2.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(d2.get("exit_code").and_then(JsonVal::as_i128), Some(0));
+    assert!(matches!(d2.get("trapped"), Some(JsonVal::Null)));
+
+    // 3. Real div-by-zero trap 101 under long TEMP -> ok:true, exit_code:101, trapped:101
+    let out3 = Command::new(exe)
+        .args(["run", div0.to_str().unwrap(), "--engine", "native", "--json"])
+        .env("TEMP", &long_tmp)
+        .env("TMP", &long_tmp)
+        .output()
+        .expect("spawn whit");
+    assert_eq!(
+        out3.status.code(),
+        Some(101),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let d3 = must_parse_json(&String::from_utf8_lossy(&out3.stdout));
+    assert_eq!(d3.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(d3.get("trapped").and_then(JsonVal::as_i128), Some(101));
+
+    // 4. Zero leftover temp .exe or sentinel directories in long_tmp!
+    let leftover: Vec<_> = fs::read_dir(&long_tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "temp files leaked in long_tmp: {leftover:?}"
+    );
+}

@@ -391,6 +391,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 let start = self.advance().span;
+                self.skip_newlines();
                 if *self.cur() == TokenKind::RParen {
                     let end = self.advance().span;
                     Some(TypeExpr {
@@ -435,7 +436,7 @@ impl<'a> Parser<'a> {
             let stmt_start_pos = self.pos;
             match self.parse_stmt_or_tail() {
                 Some(ParsedItem::Stmt(stmt)) => {
-                    stmts.push(stmt);
+                    stmts.push(*stmt);
                     if !self.consume_stmt_sep() {
                         self.sync_stmt();
                     }
@@ -515,20 +516,20 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt_or_tail(&mut self) -> Option<ParsedItem> {
         match self.cur() {
-            TokenKind::Let => self.parse_let_stmt().map(ParsedItem::Stmt),
-            TokenKind::Return => self.parse_return_stmt().map(ParsedItem::Stmt),
-            TokenKind::While => self.parse_while_stmt().map(ParsedItem::Stmt),
-            TokenKind::For => self.parse_for_stmt().map(ParsedItem::Stmt),
-            TokenKind::Loop => self.parse_loop_stmt().map(ParsedItem::Stmt),
+            TokenKind::Let => self.parse_let_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
+            TokenKind::Return => self.parse_return_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
+            TokenKind::While => self.parse_while_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
+            TokenKind::For => self.parse_for_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
+            TokenKind::Loop => self.parse_loop_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
             TokenKind::Break => {
                 let sp = self.advance().span;
-                Some(ParsedItem::Stmt(Stmt::Break { span: sp }))
+                Some(ParsedItem::Stmt(Box::new(Stmt::Break { span: sp })))
             }
             TokenKind::Continue => {
                 let sp = self.advance().span;
-                Some(ParsedItem::Stmt(Stmt::Continue { span: sp }))
+                Some(ParsedItem::Stmt(Box::new(Stmt::Continue { span: sp })))
             }
-            TokenKind::Assert => self.parse_assert_stmt().map(ParsedItem::Stmt),
+            TokenKind::Assert => self.parse_assert_stmt().map(|s| ParsedItem::Stmt(Box::new(s))),
             _ => {
                 let expr = self.parse_expr(true)?;
                 // Check for assignment operator on the SAME line.
@@ -537,12 +538,12 @@ impl<'a> Parser<'a> {
                     let rhs = self.parse_expr(true)?;
                     let span = expr.span.merge(rhs.span);
                     match expr_to_lvalue(&expr) {
-                        Some(target) => Some(ParsedItem::Stmt(Stmt::Assign {
+                        Some(target) => Some(ParsedItem::Stmt(Box::new(Stmt::Assign {
                             target,
                             op,
                             value: rhs,
                             span,
-                        })),
+                        }))),
                         None => {
                             self.diags.push(Diagnostic::error(
                                 "E0077",
@@ -682,9 +683,14 @@ impl<'a> Parser<'a> {
             if l_bp < min_bp {
                 break;
             }
-            self.advance();
+            let op_span = self.advance().span;
             self.skip_newlines(); // Newlines skipped AFTER binary operator per SPEC.
-            let rhs = self.parse_bp(r_bp, allow_struct_lit)?;
+            if !self.enter_nesting(op_span) {
+                return None;
+            }
+            let rhs = self.parse_bp(r_bp, allow_struct_lit);
+            self.leave_nesting();
+            let rhs = rhs?;
             let span = lhs.span.merge(rhs.span);
             lhs = Expr::new(
                 ExprKind::Binary {
@@ -711,9 +717,12 @@ impl<'a> Parser<'a> {
                         .with_hint("use `&&` or parentheses, e.g. `a < b && b < c`"),
                     );
                     // Consume the chained rhs to avoid cascading junk diagnostics.
-                    self.advance();
+                    let cmp_span = self.advance().span;
                     self.skip_newlines();
-                    let _ = self.parse_bp(r_bp, allow_struct_lit);
+                    if self.enter_nesting(cmp_span) {
+                        let _ = self.parse_bp(r_bp, allow_struct_lit);
+                        self.leave_nesting();
+                    }
                 }
             }
         }
@@ -900,6 +909,9 @@ impl<'a> Parser<'a> {
         if !self.enter_nesting(start) {
             return None;
         }
+        if self.in_parens {
+            self.skip_newlines();
+        }
         let cond = match self.parse_expr(false) {
             Some(c) => c,
             None => {
@@ -907,6 +919,9 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
+        if self.in_parens {
+            self.skip_newlines();
+        }
         let then_branch = match self.parse_block() {
             Some(b) => b,
             None => {
@@ -920,6 +935,9 @@ impl<'a> Parser<'a> {
         let (next_tok, next_idx) = self.peek_skip_newlines();
         let else_branch = if *next_tok == TokenKind::Else {
             self.pos = next_idx + 1; // consume newlines + `else`
+            if self.in_parens {
+                self.skip_newlines();
+            }
             if *self.cur() == TokenKind::If {
                 let Some(elif) = self.parse_if_expr() else {
                     self.leave_nesting();
@@ -1051,7 +1069,7 @@ impl<'a> Parser<'a> {
 }
 
 enum ParsedItem {
-    Stmt(Stmt),
+    Stmt(Box<Stmt>),
     Expr(Expr),
 }
 

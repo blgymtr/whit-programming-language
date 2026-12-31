@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::ir::{
     BlockId, EffectOp, FuncId, IrBlock, IrFunc, IrInst, IrModule, IrTerm, Reg, ScalarTy,
@@ -62,7 +62,25 @@ enum Subcmd {
     Ir,
 }
 
-/// RAII guard for a unique temporary `.exe` file in `std::env::temp_dir()`.
+/// Resolve a short-path-friendly temporary root shared by `TempExe` and `TempFlag`.
+fn resolve_run_temp_root() -> PathBuf {
+    let raw_dir = std::env::temp_dir();
+    let s = raw_dir.to_string_lossy();
+    if s.encode_utf16().count() > 180 || s.starts_with(r"\\?\") {
+        #[cfg(windows)]
+        {
+            if let Some(short) = try_short_windows_path(&raw_dir) {
+                let ps = short.to_string_lossy();
+                if !ps.starts_with(r"\\?\") && ps.encode_utf16().count() <= 180 {
+                    return short;
+                }
+            }
+        }
+    }
+    raw_dir
+}
+
+/// RAII guard for a unique temporary `.exe` file in `resolve_run_temp_root()`.
 /// Guarantees deletion on drop across all normal and early-return paths.
 struct TempExe {
     path: PathBuf,
@@ -71,7 +89,7 @@ struct TempExe {
 impl TempExe {
     fn create(bytes: &[u8]) -> io::Result<Self> {
         let pid = std::process::id();
-        let dir = std::env::temp_dir();
+        let dir = resolve_run_temp_root();
         loop {
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = dir.join(format!("whit_run_{pid}_{seq}.exe"));
@@ -470,120 +488,153 @@ fn try_short_windows_path(path: &Path) -> Option<PathBuf> {
     unsafe extern "system" {
         fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, buf_len: u32) -> u32;
     }
+    fn query(wide_in: &[u16]) -> Option<String> {
+        let needed = unsafe { GetShortPathNameW(wide_in.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe { GetShortPathNameW(wide_in.as_ptr(), buf.as_mut_ptr(), needed) };
+        if written == 0 || written >= needed {
+            return None;
+        }
+        buf.truncate(written as usize);
+        OsString::from_wide(&buf).into_string().ok()
+    }
+
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
-    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if needed == 0 {
-        return None;
+    let mut short = query(&wide);
+    if short.is_none() {
+        let raw = path.to_string_lossy();
+        if !raw.starts_with(r"\\") && raw.len() >= 3 && raw.as_bytes()[1] == b':' {
+            let prefixed = format!(r"\\?\{raw}");
+            let mut wide_ext: Vec<u16> = prefixed.encode_utf16().collect();
+            wide_ext.push(0);
+            short = query(&wide_ext);
+        }
     }
-    let mut buf = vec![0u16; needed as usize];
-    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
-    if written == 0 || written >= needed {
-        return None;
-    }
-    buf.truncate(written as usize);
-    Some(PathBuf::from(OsString::from_wide(&buf)))
+    let s = short?;
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.starts_with("UNC\\") {
+            s.as_str()
+        } else {
+            rest
+        }
+    } else {
+        s.as_str()
+    };
+    Some(PathBuf::from(stripped))
 }
 
-/// RAII guard for an exclusively created sentinel file written with a unique nonce ONLY on
-/// normal return from an `I64`-returning entry during `whit run --engine native --json`.
+/// Dedicated trap code emitted ONLY if both primary and fallback sentinel writes fail inside
+/// `whit run --engine native --json` wrapper (never emitted for standalone `whit build`).
+const NATIVE_PROBE_WRITE_ERR: u32 = 0xE040_0403;
+
+/// RAII guard for a private, exclusively created temporary directory holding primary (`ok.flag`)
+/// and fallback (`alt.flag`) sentinels written with a unique nonce ONLY on normal return from
+/// an `I64`-returning entry during `whit run --engine native --json`.
 /// Never deletes pre-existing files or directories.
 struct TempFlag {
+    dir: PathBuf,
     path: PathBuf,
+    alt_path: PathBuf,
     path_str: String,
+    alt_path_str: String,
     nonce: String,
 }
 
 impl TempFlag {
     fn create() -> Result<Self, String> {
         let pid = std::process::id();
-        let raw_dir = std::env::temp_dir();
-        let dir = {
-            let s = raw_dir.to_string_lossy();
-            // Strip Windows extended-length prefix if possible, or fall back to 8.3 short path
-            // so the full sentinel path fits inside SPEC's 260 UTF-16 unit limit.
-            if s.encode_utf16().count() > 210 || s.starts_with(r"\\?\") {
-                #[cfg(windows)]
-                {
-                    try_short_windows_path(&raw_dir)
-                        .filter(|p| {
-                            let ps = p.to_string_lossy();
-                            !ps.starts_with(r"\\?\") && ps.encode_utf16().count() <= 210
-                        })
-                        .unwrap_or(raw_dir)
-                }
-                #[cfg(not(windows))]
-                {
-                    raw_dir
-                }
-            } else {
-                raw_dir
-            }
-        };
+        let root = resolve_run_temp_root();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
 
         for _ in 0..1024 {
             let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("whit_ok_{pid}_{seq}.flag"));
-            let Some(path_str) = path.to_str().map(str::to_string) else {
-                return Err("temporary directory path is not valid UTF-8".to_string());
-            };
-            if path_str.contains('\0') || path_str.encode_utf16().count() + 1 > 260 {
-                return Err(format!(
-                    "temporary sentinel path exceeds 260 UTF-16 unit limit (`{path_str}`)"
-                ));
-            }
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    // Close empty exclusively-owned 0-byte file; child overwrites it with `nonce`
-                    // only on normal return.
-                    drop(file);
-                    let nonce = format!("WHIT_OK_{pid}_{seq}");
-                    return Ok(Self {
-                        path,
-                        path_str,
-                        nonce,
-                    });
-                }
+            let tag = nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(seq);
+            let dir = root.join(format!("wp_{pid}_{seq}_{:x}", tag & 0xFFFF_FFFF));
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
                 Err(e)
                     if matches!(
                         e.kind(),
                         io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
                     ) =>
                 {
-                    // Never delete pre-existing files or directories; advance to a fresh slot.
                     continue;
                 }
                 Err(e) => {
                     return Err(format!(
-                        "failed to reserve sentinel file `{}`: {e}",
-                        path.display()
+                        "failed to create sentinel directory `{}`: {e}",
+                        dir.display()
                     ));
                 }
             }
+
+            let path = dir.join("ok.flag");
+            let alt_path = dir.join("alt.flag");
+            let (Some(path_str), Some(alt_path_str)) = (
+                path.to_str().map(str::to_string),
+                alt_path.to_str().map(str::to_string),
+            ) else {
+                let _ = fs::remove_dir_all(&dir);
+                return Err("temporary sentinel directory path is not valid UTF-8".to_string());
+            };
+            if path_str.contains('\0')
+                || alt_path_str.contains('\0')
+                || path_str.encode_utf16().count() + 1 > 260
+                || alt_path_str.encode_utf16().count() + 1 > 260
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!(
+                    "temporary sentinel path exceeds 260 UTF-16 unit limit (`{path_str}`)"
+                ));
+            }
+            if let Err(e) = OpenOptions::new().write(true).create_new(true).open(&path) {
+                let _ = fs::remove_dir_all(&dir);
+                return Err(format!(
+                    "failed to reserve sentinel file `{}`: {e}",
+                    path.display()
+                ));
+            }
+            let nonce = format!("WHIT_OK_{pid}_{seq}_{tag:016x}");
+            return Ok(Self {
+                dir,
+                path,
+                alt_path,
+                path_str,
+                alt_path_str,
+                nonce,
+            });
         }
-        Err("exhausted unique sentinel file attempts in temporary directory".to_string())
+        Err("exhausted unique sentinel directory attempts in temporary directory".to_string())
     }
 
     fn verify_normal_return(&self) -> bool {
-        match fs::read(&self.path) {
-            Ok(bytes) => bytes == self.nonce.as_bytes(),
-            Err(_) => false,
-        }
+        let want = self.nonce.as_bytes();
+        matches!(fs::read(&self.path), Ok(b) if b == want)
+            || matches!(fs::read(&self.alt_path), Ok(b) if b == want)
     }
 }
 
 impl Drop for TempFlag {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 /// Wrap an `I64`-returning entry in a cloned `IrModule` so normal return writes `nonce` into the
-/// exclusively owned sentinel file right before exiting, distinguishing normal return `101` from
-/// a real trap `101` without altering standalone `whit build` output, stdout, stderr, or exit code.
+/// primary sentinel file (falling back to `alt_path` if primary is locked; trapping with
+/// `NATIVE_PROBE_WRITE_ERR` if both fail so sentinel write errors are never misclassified as
+/// program traps). Standalone `whit build` is completely unaffected.
 fn wrap_i64_entry_with_sentinel(
     module: &IrModule,
     sentinel_path: &str,
+    alt_path: &str,
     nonce: &str,
 ) -> Option<IrModule> {
     let old_entry = module.entry?;
@@ -593,6 +644,7 @@ fn wrap_i64_entry_with_sentinel(
     }
     let mut wrapped = module.clone();
     let path_str = wrapped.intern_str(sentinel_path);
+    let alt_str = wrapped.intern_str(alt_path);
     let ok_str = wrapped.intern_str(nonce);
     let new_id = FuncId(wrapped.funcs.len() as u32);
     let wrapper = IrFunc {
@@ -601,59 +653,112 @@ fn wrap_i64_entry_with_sentinel(
         params: Vec::new(),
         ret_ty: ScalarTy::I64,
         slots: Vec::new(),
-        num_regs: 8,
-        blocks: vec![IrBlock {
-            id: BlockId(0),
-            insts: vec![
-                IrInst::Call {
-                    dst: Some(Reg(0)),
-                    callee: old_entry,
-                    args: Vec::new(),
+        num_regs: 11,
+        blocks: vec![
+            // bb0: call real entry, attempt primary sentinel write
+            IrBlock {
+                id: BlockId(0),
+                insts: vec![
+                    IrInst::Call {
+                        dst: Some(Reg(0)),
+                        callee: old_entry,
+                        args: Vec::new(),
+                    },
+                    IrInst::ConstInt {
+                        dst: Reg(1),
+                        ty: ScalarTy::Ptr,
+                        value: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: Reg(2),
+                        ty: ScalarTy::U64,
+                        value: 0,
+                    },
+                    IrInst::StrAddr {
+                        dst: Reg(3),
+                        str_id: path_str,
+                    },
+                    IrInst::ConstInt {
+                        dst: Reg(4),
+                        ty: ScalarTy::U64,
+                        value: sentinel_path.len() as u64,
+                    },
+                    IrInst::StrAddr {
+                        dst: Reg(5),
+                        str_id: ok_str,
+                    },
+                    IrInst::ConstInt {
+                        dst: Reg(6),
+                        ty: ScalarTy::U64,
+                        value: nonce.len() as u64,
+                    },
+                    IrInst::Effect(EffectOp::FsWriteStr {
+                        prefix_ptr: Reg(1),
+                        prefix_len: Reg(2),
+                        path_ptr: Reg(3),
+                        path_len: Reg(4),
+                        data_ptr: Reg(5),
+                        data_len: Reg(6),
+                        dst: Reg(7),
+                    }),
+                ],
+                term: IrTerm::Branch {
+                    cond: Reg(7),
+                    then_bb: BlockId(1),
+                    else_bb: BlockId(2),
                 },
-                IrInst::ConstInt {
-                    dst: Reg(1),
-                    ty: ScalarTy::Ptr,
-                    value: 0,
+            },
+            // bb1: sentinel succeeded -> return real entry's I64 unchanged
+            IrBlock {
+                id: BlockId(1),
+                insts: Vec::new(),
+                term: IrTerm::Return(Some(Reg(0))),
+            },
+            // bb2: primary sentinel write failed -> try fallback sentinel in private dir
+            IrBlock {
+                id: BlockId(2),
+                insts: vec![
+                    IrInst::StrAddr {
+                        dst: Reg(8),
+                        str_id: alt_str,
+                    },
+                    IrInst::ConstInt {
+                        dst: Reg(9),
+                        ty: ScalarTy::U64,
+                        value: alt_path.len() as u64,
+                    },
+                    IrInst::Effect(EffectOp::FsWriteStr {
+                        prefix_ptr: Reg(1),
+                        prefix_len: Reg(2),
+                        path_ptr: Reg(8),
+                        path_len: Reg(9),
+                        data_ptr: Reg(5),
+                        data_len: Reg(6),
+                        dst: Reg(10),
+                    }),
+                ],
+                term: IrTerm::Branch {
+                    cond: Reg(10),
+                    then_bb: BlockId(1),
+                    else_bb: BlockId(3),
                 },
-                IrInst::ConstInt {
-                    dst: Reg(2),
-                    ty: ScalarTy::U64,
-                    value: 0,
+            },
+            // bb3: both sentinel writes failed -> signal probe write failure explicitly
+            IrBlock {
+                id: BlockId(3),
+                insts: Vec::new(),
+                term: IrTerm::Trap {
+                    code: NATIVE_PROBE_WRITE_ERR,
                 },
-                IrInst::StrAddr {
-                    dst: Reg(3),
-                    str_id: path_str,
-                },
-                IrInst::ConstInt {
-                    dst: Reg(4),
-                    ty: ScalarTy::U64,
-                    value: sentinel_path.len() as u64,
-                },
-                IrInst::StrAddr {
-                    dst: Reg(5),
-                    str_id: ok_str,
-                },
-                IrInst::ConstInt {
-                    dst: Reg(6),
-                    ty: ScalarTy::U64,
-                    value: nonce.len() as u64,
-                },
-                IrInst::Effect(EffectOp::FsWriteStr {
-                    prefix_ptr: Reg(1),
-                    prefix_len: Reg(2),
-                    path_ptr: Reg(3),
-                    path_len: Reg(4),
-                    data_ptr: Reg(5),
-                    data_len: Reg(6),
-                    dst: Reg(7),
-                }),
-            ],
-            term: IrTerm::Return(Some(Reg(0))),
-        }],
+            },
+        ],
         is_test: false,
     };
     wrapped.funcs.push(wrapper);
     wrapped.entry = Some(new_id);
+    if crate::verify::verify(&wrapped).is_err() {
+        return None;
+    }
     Some(wrapped)
 }
 
@@ -715,7 +820,12 @@ fn cmd_run(sf: &SourceFile, module: &IrModule, engine: Engine, json: bool) -> i3
             let (flag, run_module_owned) = if json && entry_ret == Some(ScalarTy::I64) {
                 match TempFlag::create() {
                     Ok(f) => {
-                        let wrapped = wrap_i64_entry_with_sentinel(module, &f.path_str, &f.nonce);
+                        let wrapped = wrap_i64_entry_with_sentinel(
+                            module,
+                            &f.path_str,
+                            &f.alt_path_str,
+                            &f.nonce,
+                        );
                         match wrapped {
                             Some(w) => (Some(f), Some(w)),
                             None => {
@@ -785,6 +895,14 @@ fn cmd_run(sf: &SourceFile, module: &IrModule, engine: Engine, json: bool) -> i3
                 } else if let Some(ref f) = flag {
                     if f.verify_normal_return() {
                         None
+                    } else if exit_code == 0 || exit_code == NATIVE_PROBE_WRITE_ERR {
+                        drop(flag);
+                        return emit_single_error(
+                            sf,
+                            "E0403",
+                            "native run trap sentinel could not be written or verified",
+                            true,
+                        );
                     } else {
                         Some(exit_code)
                     }

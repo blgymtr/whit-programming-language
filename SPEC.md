@@ -189,6 +189,7 @@ Every backend (`interp`, `x64/PE`, future `WASM32`/`C11`) MUST match these exact
 | `E0118` | `recursive_struct` |
 | `E0119` | `reserved_builtin_fn_name` |
 | `E0120` | `struct_too_large` |
+| `E0121` | `expression_nesting_depth_exceeded` |
 | `E0201` | `cannot_mutate_immutable_borrow` |
 | `E0202` | `moved_read_param` |
 | `E0203` | `missing_mut_at_call` |

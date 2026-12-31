@@ -30,6 +30,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn single_block_func(
     id: u32,
     name: &str,
@@ -272,14 +273,17 @@ fn binop_div_rem_valid_and_trap_101() {
 
             let udiv = run_binop(IrBinOp::UDiv, ScalarTy::U64, a, ScalarTy::U64, b);
             let urem = run_binop(IrBinOp::URem, ScalarTy::U64, a, ScalarTy::U64, b);
-            if b == 0 {
-                assert_eq!(udiv.trapped, Some(trap::DIV_ERROR));
-                assert_eq!(udiv.exit_code, trap::DIV_ERROR);
-                assert_eq!(urem.trapped, Some(trap::DIV_ERROR));
-                assert_eq!(urem.exit_code, trap::DIV_ERROR);
-            } else {
-                assert_ok_val(&udiv, a / b);
-                assert_ok_val(&urem, a % b);
+            match (a.checked_div(b), a.checked_rem(b)) {
+                (Some(q), Some(r)) => {
+                    assert_ok_val(&udiv, q);
+                    assert_ok_val(&urem, r);
+                }
+                _ => {
+                    assert_eq!(udiv.trapped, Some(trap::DIV_ERROR));
+                    assert_eq!(udiv.exit_code, trap::DIV_ERROR);
+                    assert_eq!(urem.trapped, Some(trap::DIV_ERROR));
+                    assert_eq!(urem.exit_code, trap::DIV_ERROR);
+                }
             }
         }
     }
