@@ -1094,3 +1094,160 @@ fn e2e_cli_audit_m1_r2_long_temp_native_run_and_trap_probe() {
         "temp files leaked in long_tmp: {leftover:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn e2e_cli_audit_m1_r3_windows_sharing_violation_never_fabricates_trap() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    let exe = env!("CARGO_BIN_EXE_whit");
+
+    let run_locked_case = |label: &str,
+                           body: &str,
+                           share_mode: u32,
+                           also_lock_alt: bool|
+     -> (Option<i32>, JsonVal) {
+        let dir = TestDir::new();
+        let iso_tmp = dir.path.join("iso_tmp");
+        fs::create_dir_all(&iso_tmp).unwrap();
+        let go_file = dir.path.join("go.txt");
+        let go_escaped = go_file.to_string_lossy().replace('\\', "\\\\");
+        let src = format!(
+            "fn main(fs: Fs) -> i64 {{\n    while !fs.exists(\"{go_escaped}\") {{ }}\n    {body}\n}}\n"
+        );
+        let whit_file = dir.write_file(&format!("{label}.whit"), &src);
+
+        let mut child = Command::new(exe)
+            .args([
+                "run",
+                whit_file.to_str().unwrap(),
+                "--engine",
+                "native",
+                "--json",
+            ])
+            .env("TEMP", &iso_tmp)
+            .env("TMP", &iso_tmp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn whit");
+
+        // Wait for `whit` to create `wp_*/ok.flag` before releasing the Whit program.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ok_flag = loop {
+            let mut found = None;
+            if let Ok(entries) = fs::read_dir(&iso_tmp) {
+                for entry in entries.flatten() {
+                    let candidate = entry.path().join("ok.flag");
+                    if candidate.is_file() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            if let Some(p) = found {
+                break p;
+            }
+            if Instant::now() >= deadline {
+                let _ = fs::write(&go_file, "go");
+                let _ = child.kill();
+                panic!("{label}: timed out waiting for wp_*/ok.flag");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let _lock_primary = OpenOptions::new()
+            .read(true)
+            .share_mode(share_mode)
+            .open(&ok_flag)
+            .expect("open primary sentinel with custom share_mode");
+
+        let _lock_alt = if also_lock_alt {
+            let alt_flag = ok_flag.with_file_name("alt.flag");
+            Some(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(share_mode)
+                    .open(&alt_flag)
+                    .expect("lock fallback sentinel"),
+            )
+        } else {
+            None
+        };
+
+        // Release the waiting Whit program while our lock handle(s) remain held.
+        fs::write(&go_file, "go").unwrap();
+        let out = child.wait_with_output().expect("wait for whit");
+
+        // Drop lock handles explicitly before `TestDir` removes `iso_tmp`.
+        drop(_lock_alt);
+        drop(_lock_primary);
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let doc = must_parse_json(&stdout);
+        (out.status.code(), doc)
+    };
+
+    // 1. Read-denied lock on `ok.flag` (FILE_SHARE_WRITE | FILE_SHARE_DELETE, no FILE_SHARE_READ):
+    //    `whit` cannot read `ok.flag` after exit -> MUST report E0403 (exit 1), NEVER fake `trapped`.
+    for (label, body) in [
+        ("read_denied_ret42", "42"),
+        ("read_denied_ret101", "101"),
+        ("read_denied_trap101", "let z = 0\n    1 / z"),
+    ] {
+        let (code, doc) = run_locked_case(label, body, FILE_SHARE_WRITE | FILE_SHARE_DELETE, false);
+        assert_eq!(code, Some(1), "{label}: expected E0403 exit 1, doc={doc:?}");
+        assert_eq!(doc.get("ok").and_then(JsonVal::as_bool), Some(false), "{label}");
+        let diags = doc.get("diagnostics").and_then(JsonVal::as_array).unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.get("code").and_then(JsonVal::as_str) == Some("E0403")),
+            "{label}: expected E0403, got {doc:?}"
+        );
+    }
+
+    // 2. Write-denied lock on `ok.flag` (FILE_SHARE_READ | FILE_SHARE_DELETE, no FILE_SHARE_WRITE):
+    //    - Normal returns (42, 101) fall back cleanly to `alt.flag` -> `trapped: null`.
+    //    - Genuine trap (101) leaves `ok.flag` readable+empty and `alt.flag` absent -> `trapped: 101`.
+    for (label, body, want_exit, want_trapped) in [
+        ("write_denied_ret42", "42", 42, None),
+        ("write_denied_ret101", "101", 101, None),
+        ("write_denied_trap101", "let z = 0\n    1 / z", 101, Some(101)),
+    ] {
+        let (code, doc) = run_locked_case(label, body, FILE_SHARE_READ | FILE_SHARE_DELETE, false);
+        assert_eq!(code, Some(want_exit), "{label}: doc={doc:?}");
+        assert_eq!(doc.get("ok").and_then(JsonVal::as_bool), Some(true), "{label}");
+        assert_eq!(
+            doc.get("exit_code").and_then(JsonVal::as_i128),
+            Some(want_exit as i128),
+            "{label}"
+        );
+        match want_trapped {
+            None => assert!(matches!(doc.get("trapped"), Some(JsonVal::Null)), "{label}: {doc:?}"),
+            Some(t) => assert_eq!(doc.get("trapped").and_then(JsonVal::as_i128), Some(t), "{label}"),
+        }
+    }
+
+    // 3. Both `ok.flag` and `alt.flag` write-denied -> wrapper traps NATIVE_PROBE_WRITE_ERR -> E0403.
+    for (label, body) in [("both_denied_ret42", "42"), ("both_denied_ret101", "101")] {
+        let (code, doc) = run_locked_case(label, body, FILE_SHARE_READ | FILE_SHARE_DELETE, true);
+        assert_eq!(code, Some(1), "{label}: doc={doc:?}");
+        assert_eq!(doc.get("ok").and_then(JsonVal::as_bool), Some(false), "{label}");
+        let diags = doc.get("diagnostics").and_then(JsonVal::as_array).unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.get("code").and_then(JsonVal::as_str) == Some("E0403")),
+            "{label}: expected E0403, got {doc:?}"
+        );
+    }
+}

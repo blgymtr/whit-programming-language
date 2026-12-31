@@ -544,6 +544,16 @@ struct TempFlag {
     nonce: String,
 }
 
+/// Three-state verification outcome for `whit run --engine native --json` sentinel probes.
+enum SentinelState {
+    /// Primary or fallback sentinel contained the exact unique run nonce.
+    NormalReturn,
+    /// Primary reservation remained readable and empty, and fallback sentinel was absent.
+    ConfirmedTrap,
+    /// Sentinel files could not be reliably read or contained unexpected state.
+    Indeterminate(String),
+}
+
 impl TempFlag {
     fn create() -> Result<Self, String> {
         let pid = std::process::id();
@@ -614,16 +624,62 @@ impl TempFlag {
         Err("exhausted unique sentinel directory attempts in temporary directory".to_string())
     }
 
-    fn verify_normal_return(&self) -> bool {
+    fn verify_state(&self) -> SentinelState {
         let want = self.nonce.as_bytes();
-        matches!(fs::read(&self.path), Ok(b) if b == want)
-            || matches!(fs::read(&self.alt_path), Ok(b) if b == want)
+        let primary = fs::read(&self.path);
+        if matches!(&primary, Ok(b) if b == want) {
+            return SentinelState::NormalReturn;
+        }
+        let fallback = fs::read(&self.alt_path);
+        if matches!(&fallback, Ok(b) if b == want) {
+            return SentinelState::NormalReturn;
+        }
+
+        // A genuine trap in `old_entry` never reaches either sentinel write, so the primary
+        // reservation must remain readable and empty AND the fallback sentinel must be absent.
+        match (&primary, &fallback) {
+            (Ok(b), Err(e)) if b.is_empty() && e.kind() == io::ErrorKind::NotFound => {
+                SentinelState::ConfirmedTrap
+            }
+            (Err(e), _) => SentinelState::Indeterminate(format!(
+                "failed to read primary native run sentinel `{}`: {e}",
+                self.path.display()
+            )),
+            (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => {
+                SentinelState::Indeterminate(format!(
+                    "failed to read fallback native run sentinel `{}`: {e}",
+                    self.alt_path.display()
+                ))
+            }
+            (Ok(b), _) if !b.is_empty() => SentinelState::Indeterminate(format!(
+                "primary native run sentinel `{}` contained unexpected data",
+                self.path.display()
+            )),
+            (_, Ok(_)) => SentinelState::Indeterminate(format!(
+                "fallback native run sentinel `{}` contained unexpected data",
+                self.alt_path.display()
+            )),
+            _ => SentinelState::Indeterminate(
+                "native run trap sentinel could not be verified".to_string(),
+            ),
+        }
     }
 }
 
 impl Drop for TempFlag {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        for attempt in 0..5 {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(&self.alt_path);
+            match fs::remove_dir_all(&self.dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 4 => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -893,18 +949,24 @@ fn cmd_run(sf: &SourceFile, module: &IrModule, engine: Engine, json: bool) -> i3
                 let trapped = if entry_ret == Some(ScalarTy::Unit) {
                     if exit_code != 0 { Some(exit_code) } else { None }
                 } else if let Some(ref f) = flag {
-                    if f.verify_normal_return() {
-                        None
-                    } else if exit_code == 0 || exit_code == NATIVE_PROBE_WRITE_ERR {
-                        drop(flag);
-                        return emit_single_error(
-                            sf,
-                            "E0403",
-                            "native run trap sentinel could not be written or verified",
-                            true,
-                        );
-                    } else {
-                        Some(exit_code)
+                    match f.verify_state() {
+                        SentinelState::NormalReturn => None,
+                        SentinelState::ConfirmedTrap => {
+                            if exit_code == 0 || exit_code == NATIVE_PROBE_WRITE_ERR {
+                                drop(flag);
+                                return emit_single_error(
+                                    sf,
+                                    "E0403",
+                                    "native run trap sentinel could not be written or verified",
+                                    true,
+                                );
+                            }
+                            Some(exit_code)
+                        }
+                        SentinelState::Indeterminate(reason) => {
+                            drop(flag);
+                            return emit_single_error(sf, "E0403", reason, true);
+                        }
                     }
                 } else {
                     None
