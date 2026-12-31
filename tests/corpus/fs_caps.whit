@@ -1,0 +1,32 @@
+// File system capabilities: root Fs write_text/exists and attenuated FsRead.
+fn check_ro(ro: FsRead, io: Stdio) {
+    print_bool_ln(io, ro.exists("hello.txt"))
+    print_bool_ln(io, ro.exists("missing.txt"))
+}
+
+fn print_bool_ln(io: Stdio, b: bool) {
+    io.print_bool(b)
+    io.println("")
+}
+
+fn main(io: Stdio, fs: Fs) {
+    // Write into root and into pre-created "sandbox" subdirectory
+    print_bool_ln(io, fs.exists("sandbox"))
+    print_bool_ln(io, fs.write_text("root_out.txt", "kök dosya: ğüşİöç\n"))
+    print_bool_ln(io, fs.exists("root_out.txt"))
+    print_bool_ln(io, fs.write_text("sandbox\\hello.txt", "merhaba sandbox\n"))
+
+    // Attenuate to read-only under "sandbox"
+    let ro = fs.read_only("sandbox")
+    check_ro(ro, io)
+
+    // Overwrite file and verify empty data works
+    print_bool_ln(io, fs.write_text("empty.txt", ""))
+    print_bool_ln(io, fs.exists("empty.txt"))
+
+    // NUL byte in path must return false without trapping
+    print_bool_ln(io, fs.exists("bad\0name"))
+    print_bool_ln(io, fs.write_text("bad\0name", "x"))
+
+    io.println("fs_caps_ok")
+}

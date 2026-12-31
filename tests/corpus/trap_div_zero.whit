@@ -1,0 +1,10 @@
+// Division by zero must preserve prior output and trap with exit code 101.
+fn div_it(a: i64, b: i64) -> i64 {
+    a / b
+}
+
+fn main() needs { Stdio } {
+    println("before_div_zero")
+    let _x = div_it(10, 0)
+    println("after_div_zero_unreachable")
+}

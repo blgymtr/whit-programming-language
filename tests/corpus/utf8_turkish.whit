@@ -1,0 +1,13 @@
+// UTF-8 Turkish text, emojis, escapes, empty strings, stdout and stderr.
+fn main(io: Stdio) {
+    io.println("Merhaba Dünya! ğüşİöç ĞÜŞİÖÇ")
+    io.println("Pijamalı hasta yağız şoföre çabucak güvendi.")
+    io.print("Satır1")
+    io.print(" ")
+    io.println("Satır2")
+    io.print("")
+    io.println("")
+    io.println("escape:\t\"quoted\"\\slash\nline2")
+    io.eprintln("Hata çıktısı: İıŞşĞğÜüÖöÇç")
+    io.println("ok_utf8")
+}

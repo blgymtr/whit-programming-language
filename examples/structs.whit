@@ -1,0 +1,81 @@
+// Value-semantics ownership: @copy struct, affine struct, mut/move parameters, and sret returns.
+
+@copy
+struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+struct Account {
+    id: u64,
+    balance: i64,
+    origin: Vec2,
+}
+
+fn make_vec2(x: i64, y: i64) -> Vec2 {
+    Vec2 { x: x, y: y }
+}
+
+fn translate(mut v: Vec2, dx: i64, dy: i64) {
+    v.x += dx
+    v.y += dy
+}
+
+fn open_account(id: u64, initial: i64, origin: Vec2) -> Account {
+    Account {
+        id: id,
+        balance: initial,
+        origin: origin,
+    }
+}
+
+fn current_balance(acc: Account) -> i64 {
+    acc.balance
+}
+
+fn deposit(mut acc: Account, amount: i64) {
+    acc.balance += amount
+}
+
+fn relocate_account(move acc: Account, new_origin: Vec2) -> Account {
+    Account {
+        id: acc.id,
+        balance: acc.balance,
+        origin: new_origin,
+    }
+}
+
+fn close_account(move acc: Account) -> i64 {
+    acc.balance
+}
+
+fn main() needs { Stdio } {
+    let mut pos = make_vec2(3, 4)
+    translate(mut pos, 7, -2)
+
+    // Vec2 is @copy, so `pos` remains usable after passing by value.
+    let mut acc = open_account(1, 100, pos)
+    deposit(mut acc, 50)
+
+    let moved_acc = relocate_account(move acc, make_vec2(pos.x + 1, pos.y + 1))
+    let payout = close_account(move moved_acc)
+
+    print("final payout = ")
+    println_i64(payout)
+}
+
+test "copy and affine struct ownership" {
+    let mut v = make_vec2(10, 20)
+    translate(mut v, 5, -5)
+    assert v.x == 15
+    assert v.y == 15
+
+    let mut acc = open_account(42, 200, v)
+    assert current_balance(acc) == 200
+    deposit(mut acc, 75)
+    assert current_balance(acc) == 275
+
+    let acc2 = relocate_account(move acc, make_vec2(0, 0))
+    assert acc2.origin.x == 0
+    assert close_account(move acc2) == 275
+}

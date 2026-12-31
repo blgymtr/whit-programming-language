@@ -1,0 +1,108 @@
+// Arithmetic, bitwise, shift, comparison, wrapping, and precedence tests.
+fn main() -> i64 needs { Stdio } {
+    // Basic signed arithmetic
+    let a: i64 = 42
+    let b: i64 = 7
+    println_i64(a + b)
+    println_i64(a - b)
+    println_i64(a * b)
+    println_i64(a / b)
+    println_i64(a % b)
+
+    // Negative division and remainder (truncation toward zero)
+    let neg_a: i64 = -43
+    println_i64(neg_a / b)
+    println_i64(neg_a % b)
+    println_i64(43 / -7)
+    println_i64(43 % -7)
+    println_i64(-43 / -7)
+    println_i64(-43 % -7)
+
+    // i64 boundaries and wrapping
+    let min_i: i64 = -9223372036854775808
+    let max_i: i64 = 9223372036854775807
+    println_i64(min_i)
+    println_i64(max_i)
+    println_i64(max_i + 1)
+    println_i64(min_i - 1)
+    println_i64(-min_i)
+    println_i64(max_i * 2)
+    println_i64(min_i >> 1)
+    println_i64(min_i >> 63)
+    println_i64(min_i >> 64)
+    println_i64(1 << 63)
+    println_i64(1 << 65)
+
+    // Unsigned arithmetic, wrapping, logical shift right
+    let u_max: u64 = 0xffff_ffff_ffff_ffff
+    let u_one: u64 = 1
+    let u_two: u64 = 2
+    println_u64(u_max)
+    println_u64(u_max + u_one)
+    println_u64(0 - u_one)
+    println_u64(u_max * u_two)
+    println_u64(u_max / 1000)
+    println_u64(u_max % 1000)
+    println_u64(u_max >> 1)
+    println_u64(u_max >> 63)
+    println_u64(u_max >> 64)
+    println_u64(u_one << 63)
+
+    // Shift with opposite signedness shift count
+    let shift_i: i64 = 4
+    let shift_u: u64 = 5
+    println_i64(1 << shift_u)
+    println_u64(u_max >> shift_i)
+    println_i64(min_i >> shift_u)
+
+    // Bitwise operators and complement
+    let p: u64 = 0xf0f0_0f0f_aaaa_5555
+    let q: u64 = 0x1234_5678_9abc_def0
+    println_u64(p & q)
+    println_u64(p | q)
+    println_u64(p ^ q)
+    println_u64(~p)
+    println_i64(~a)
+    println_i64(~(-1))
+
+    // Comparisons (signed, unsigned, bool)
+    print_bool(-1 < 1)
+    println("")
+    print_bool(u_max > u_one)
+    println("")
+    print_bool(min_i <= max_i)
+    println("")
+    print_bool(max_i >= max_i)
+    println("")
+    print_bool(u_one <= u_one)
+    println("")
+    print_bool(u_one >= u_two)
+    println("")
+    print_bool((a == 42) == true)
+    println("")
+    print_bool((a != 42) != false)
+    println("")
+    print_bool(!false)
+    println("")
+
+    // Compound assignments and left-to-right order
+    let mut m: i64 = 10
+    m += 5
+    m -= 3
+    m *= 4
+    m /= 6
+    m %= 5
+    println_i64(m)
+
+    // Precedence check
+    let prec: i64 = 2 + 3 * 4 - 10 / 2 + (8 & 12) + (1 << 3)
+    println_i64(prec)
+
+    // Hex / underscore literals
+    let h: u64 = 0x10_00_00
+    println_u64(h)
+
+    // Exit code uses low 32 bits of i64
+    let exit_val: i64 = 0x1_0000_0007
+    exit_val
+}

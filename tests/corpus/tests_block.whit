@@ -1,0 +1,41 @@
+// Inline test blocks (pure, no capabilities) alongside main.
+@copy
+struct Vec2 {
+    x: i64,
+    y: i64,
+}
+
+fn dot(a: Vec2, b: Vec2) -> i64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn scale(mut v: Vec2, k: i64) {
+    v.x *= k
+    v.y *= k
+}
+
+fn main() needs { Stdio } {
+    let v = Vec2 { x: 3, y: 4 }
+    println_i64(dot(v, v))
+}
+
+test "vec2 dot product" {
+    let a = Vec2 { x: 2, y: -3 }
+    let b = Vec2 { x: 5, y: 4 }
+    assert dot(a, b) == -2
+}
+
+test "vec2 mut scale" {
+    let mut v = Vec2 { x: 3, y: 7 }
+    scale(mut v, 4)
+    assert v.x == 12
+    assert v.y == 28
+}
+
+test "loop accumulation" {
+    let mut s: i64 = 0
+    for i in 1..11 {
+        s += i
+    }
+    assert s == 55
+}

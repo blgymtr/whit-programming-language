@@ -1,0 +1,26 @@
+// Attenuable capabilities: explicit Stdio + Fs handles and fs.read_only(...) narrowing to FsRead.
+
+fn inspect_examples_dir(io: Stdio, examples_ro: FsRead) -> bool {
+    // `examples_ro` is narrowed to read-only under "examples":
+    // calling `examples_ro.write_text(...)` would be compile error E0301 (capability_denied).
+    let found = examples_ro.exists("hello.whit")
+    io.print("examples/hello.whit exists: ")
+    io.print_bool(found)
+    io.println("")
+    found
+}
+
+fn save_text_with_full_fs(fs: Fs, path: str, content: str) -> bool {
+    fs.write_text(path, content)
+}
+
+fn main(io: Stdio, fs: Fs) -> i64 {
+    let has_examples = fs.exists("examples")
+    io.print("examples directory exists: ")
+    io.print_bool(has_examples)
+    io.println("")
+
+    let narrowed: FsRead = fs.read_only("examples")
+    let _ = inspect_examples_dir(io, narrowed)
+    0
+}

@@ -1,0 +1,134 @@
+// Structs, @copy vs affine move semantics, mut borrows, hidden return pointers, empty struct.
+@copy
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+@copy
+struct Empty {}
+
+struct Boxed {
+    tag: str,
+    val: i64,
+    pos: Point,
+}
+
+fn make_point(x: i64, y: i64) -> Point {
+    Point { x: x, y: y }
+}
+
+fn add_points(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+fn translate(mut p: Point, dx: i64, dy: i64) {
+    p.x += dx
+    p.y += dy
+}
+
+fn double_point_val(p: Point) -> Point {
+    Point { x: p.x * 2, y: p.y * 2 }
+}
+
+fn read_box(b: Boxed) -> i64 needs { Stdio } {
+    print(b.tag)
+    print("=")
+    println_i64(b.val)
+    b.val + b.pos.x + b.pos.y
+}
+
+fn bump_box(mut b: Boxed, delta: i64) {
+    b.val += delta
+    translate(mut b.pos, 1, -1)
+}
+
+fn consume_box(move b: Boxed) -> i64 {
+    b.val * 10 + b.pos.x - b.pos.y
+}
+
+fn make_box(tag: str, val: i64, x: i64, y: i64) -> Boxed {
+    Boxed {
+        tag: tag,
+        val: val,
+        pos: Point { x: x, y: y },
+    }
+}
+
+fn take_empty(e: Empty) -> i64 {
+    42
+}
+
+fn make_empty() -> Empty {
+    Empty {}
+}
+
+fn swap_i64(mut a: i64, mut b: i64) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+fn order_probe(label: str, v: i64) -> i64 needs { Stdio } {
+    println(label)
+    v
+}
+
+fn main() needs { Stdio } {
+    // Copy struct operations and x = f(x) safety (hidden result temp slot + MemCopy)
+    let mut p = make_point(3, 4)
+    translate(mut p, 10, -2)
+    println_i64(p.x)
+    println_i64(p.y)
+
+    p = double_point_val(p)
+    println_i64(p.x)
+    println_i64(p.y)
+
+    let q = add_points(p, make_point(1, 2))
+    println_i64(q.x)
+    println_i64(q.y)
+
+    // Non-@copy struct: borrow, mut borrow, move, reassign after move
+    let mut b = make_box("first", 7, 2, 3)
+    let s1 = read_box(b)
+    println_i64(s1)
+
+    bump_box(mut b, 5)
+    let s2 = read_box(b)
+    println_i64(s2)
+
+    let moved_res = consume_box(move b)
+    println_i64(moved_res)
+
+    // Reassigning after move makes b live again
+    b = make_box("second", 20, 4, 1)
+    let s3 = read_box(b)
+    println_i64(s3)
+
+    // Empty struct
+    let e = make_empty()
+    println_i64(take_empty(e))
+
+    // Scalar mut params
+    let mut u: i64 = 11
+    let mut v: i64 = 99
+    swap_i64(mut u, mut v)
+    println_i64(u)
+    println_i64(v)
+
+    // Left-to-right struct literal field evaluation order
+    let ordered = Point {
+        x: order_probe("field_x", 1),
+        y: order_probe("field_y", 2),
+    }
+    println_i64(ordered.x + ordered.y)
+
+    // Block value returning struct
+    let from_block = {
+        let base = make_point(5, 6)
+        add_points(base, Point { x: 10, y: 20 })
+    }
+    println_i64(from_block.x)
+    println_i64(from_block.y)
+}

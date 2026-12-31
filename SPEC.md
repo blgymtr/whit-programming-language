@@ -140,7 +140,7 @@ Every backend (`interp`, `x64/PE`, future `WASM32`/`C11`) MUST match these exact
 - `assert false`: trap code `102`.
 - Capability scope violation or empty `read_only` prefix: trap code `103`.
 - A trap ends the process with the trap code as exit code. Output written before it is kept; the trap itself prints nothing.
-- Printing emits the exact UTF-8 bytes; the newline is a single `\n`.
+- Printing emits the exact raw bytes in chronological order across stdout and stderr; the newline is a single `\n`.
 
 ### Exit Codes
 - `main` returning `unit` exits with `0`. Returning `i64` exits with the **low 32 bits** of the value, in both engines.
@@ -168,6 +168,27 @@ Every backend (`interp`, `x64/PE`, future `WASM32`/`C11`) MUST match these exact
 
 | Code | Name |
 |---|---|
+| `E0095` | `nesting_depth_exceeded` |
+| `E0101` | `unknown_variable` |
+| `E0102` | `unknown_function` |
+| `E0103` | `unknown_type` |
+| `E0104` | `duplicate_definition` |
+| `E0105` | `type_mismatch` |
+| `E0106` | `wrong_arity` |
+| `E0107` | `unknown_field` |
+| `E0108` | `unknown_method` |
+| `E0109` | `invalid_struct_fields` |
+| `E0110` | `integer_literal_out_of_range` |
+| `E0111` | `invalid_operand_type` |
+| `E0112` | `loop_control_outside_loop` |
+| `E0113` | `missing_return_value` |
+| `E0114` | `unit_param_or_field` |
+| `E0115` | `invalid_main_signature` |
+| `E0116` | `unexpected_arg_mode` |
+| `E0117` | `copy_struct_with_non_copy_field` |
+| `E0118` | `recursive_struct` |
+| `E0119` | `reserved_builtin_fn_name` |
+| `E0120` | `struct_too_large` |
 | `E0201` | `cannot_mutate_immutable_borrow` |
 | `E0202` | `moved_read_param` |
 | `E0203` | `missing_mut_at_call` |
@@ -180,3 +201,8 @@ Every backend (`interp`, `x64/PE`, future `WASM32`/`C11`) MUST match these exact
 | `E0302` | `missing_capability` |
 | `E0303` | `reserved_type_name` |
 | `E0304` | `unsupported_needs` |
+| `E0401` | `missing_main` |
+| `E0402` | `io_read_error` |
+| `E0403` | `io_write_error` |
+| `E0404` | `process_exec_error` |
+| `E0405` | `output_overwrites_input` |

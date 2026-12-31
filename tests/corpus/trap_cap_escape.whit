@@ -1,0 +1,7 @@
+// Capability scope escape under non-empty FsRead prefix must trap with exit code 103.
+fn main(io: Stdio, fs: Fs) {
+    io.println("before_escape")
+    let ro = fs.read_only("sandbox")
+    let _ok = ro.exists("..\\secret.txt")
+    io.println("after_escape_unreachable")
+}

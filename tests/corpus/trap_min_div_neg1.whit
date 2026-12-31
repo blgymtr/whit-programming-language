@@ -1,0 +1,8 @@
+// Signed i64::MIN / -1 must preserve prior output and trap with exit code 101.
+fn main() needs { Stdio } {
+    println("before_min_div")
+    let m: i64 = -9223372036854775808
+    let neg_one: i64 = -1
+    let _x = m / neg_one
+    println("after_min_div_unreachable")
+}

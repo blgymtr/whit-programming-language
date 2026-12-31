@@ -240,3 +240,99 @@ pub enum ElseBranch {
     Block(Block),
     ElseIf(Box<Expr>),
 }
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        // Iteratively drain deep expression trees (e.g., 5,000-term binary chains)
+        // so dropping an AST never overflows the thread stack.
+        let mut stack: Vec<ExprKind> = Vec::new();
+        let root = std::mem::replace(&mut self.kind, ExprKind::UnitLit);
+        stack.push(root);
+        while let Some(kind) = stack.pop() {
+            match kind {
+                ExprKind::Unary { mut expr, .. } => {
+                    stack.push(std::mem::replace(&mut expr.kind, ExprKind::UnitLit));
+                }
+                ExprKind::Binary { mut lhs, mut rhs, .. } => {
+                    stack.push(std::mem::replace(&mut lhs.kind, ExprKind::UnitLit));
+                    stack.push(std::mem::replace(&mut rhs.kind, ExprKind::UnitLit));
+                }
+                ExprKind::Call { mut args, .. } => {
+                    for arg in &mut args {
+                        stack.push(std::mem::replace(&mut arg.expr.kind, ExprKind::UnitLit));
+                    }
+                }
+                ExprKind::MethodCall { mut receiver, mut args, .. } => {
+                    stack.push(std::mem::replace(&mut receiver.kind, ExprKind::UnitLit));
+                    for arg in &mut args {
+                        stack.push(std::mem::replace(&mut arg.expr.kind, ExprKind::UnitLit));
+                    }
+                }
+                ExprKind::FieldAccess { mut base, .. } => {
+                    stack.push(std::mem::replace(&mut base.kind, ExprKind::UnitLit));
+                }
+                ExprKind::StructLit { mut fields, .. } => {
+                    for (_, expr, _) in &mut fields {
+                        stack.push(std::mem::replace(&mut expr.kind, ExprKind::UnitLit));
+                    }
+                }
+                ExprKind::If {
+                    mut cond,
+                    mut then_branch,
+                    mut else_branch,
+                } => {
+                    stack.push(std::mem::replace(&mut cond.kind, ExprKind::UnitLit));
+                    drain_block_exprs(&mut then_branch, &mut stack);
+                    if let Some(eb) = else_branch.take() {
+                        match eb {
+                            ElseBranch::Block(mut b) => drain_block_exprs(&mut b, &mut stack),
+                            ElseBranch::ElseIf(mut e) => {
+                                stack.push(std::mem::replace(&mut e.kind, ExprKind::UnitLit));
+                            }
+                        }
+                    }
+                }
+                ExprKind::Block(mut b) => {
+                    drain_block_exprs(&mut b, &mut stack);
+                }
+                ExprKind::IntLit(_)
+                | ExprKind::BoolLit(_)
+                | ExprKind::StrLit(_)
+                | ExprKind::UnitLit
+                | ExprKind::Ident(_) => {}
+            }
+        }
+    }
+}
+
+fn drain_block_exprs(block: &mut Block, stack: &mut Vec<ExprKind>) {
+    if let Some(mut tail) = block.tail_expr.take() {
+        stack.push(std::mem::replace(&mut tail.kind, ExprKind::UnitLit));
+    }
+    for stmt in block.stmts.drain(..) {
+        match stmt {
+            Stmt::Let { mut value, .. } | Stmt::Assert { cond: mut value, .. } | Stmt::Expr { expr: mut value, .. } => {
+                stack.push(std::mem::replace(&mut value.kind, ExprKind::UnitLit));
+            }
+            Stmt::Assign { mut value, .. } => {
+                stack.push(std::mem::replace(&mut value.kind, ExprKind::UnitLit));
+            }
+            Stmt::Return { value: Some(mut value), .. } => {
+                stack.push(std::mem::replace(&mut value.kind, ExprKind::UnitLit));
+            }
+            Stmt::While { mut cond, mut body, .. } => {
+                stack.push(std::mem::replace(&mut cond.kind, ExprKind::UnitLit));
+                drain_block_exprs(&mut body, stack);
+            }
+            Stmt::For { mut start, mut end, mut body, .. } => {
+                stack.push(std::mem::replace(&mut start.kind, ExprKind::UnitLit));
+                stack.push(std::mem::replace(&mut end.kind, ExprKind::UnitLit));
+                drain_block_exprs(&mut body, stack);
+            }
+            Stmt::Loop { mut body, .. } => {
+                drain_block_exprs(&mut body, stack);
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}

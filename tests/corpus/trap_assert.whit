@@ -1,0 +1,8 @@
+// Failed assert must preserve prior output and trap with exit code 102.
+fn main() needs { Stdio } {
+    println("before_assert")
+    assert 2 + 2 == 4
+    println("first_assert_ok")
+    assert 2 + 2 == 5
+    println("after_assert_unreachable")
+}
