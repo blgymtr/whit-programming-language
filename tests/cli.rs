@@ -893,3 +893,86 @@ fn e2e_cli_audit_h1_deep_nesting_returns_json_e0095_without_crash() {
         .iter()
         .any(|d| d.get("code").and_then(JsonVal::as_str) == Some("E0095")));
 }
+
+#[test]
+fn e2e_cli_audit_h1_r_nested_structs_fields_methods_and_mixed_unary() {
+    let dir = TestDir::new();
+
+    // 1. Mixed unary + parens -> clean JSON E0095, no crash!
+    let mut expr = String::new();
+    for _ in 0..24 {
+        for _ in 0..64 {
+            expr.push('-');
+        }
+        expr.push('(');
+    }
+    expr.push('1');
+    for _ in 0..24 {
+        expr.push(')');
+    }
+    let f1 = dir.write_file("mixed_unary.whit", &format!("fn main() -> i64 {{ {expr} }}\n"));
+    let r1 = run_whit(&["check", f1.to_str().unwrap(), "--json"]);
+    assert_eq!(r1.code, 1);
+    let d1 = must_parse_json(&r1.stdout);
+    assert_eq!(d1.get("ok").and_then(JsonVal::as_bool), Some(false));
+
+    // 2. 5,000 reverse-declared dependent structs -> compiles cleanly without stack overflow!
+    let mut ssrc = String::new();
+    for i in 0..5000 {
+        if i + 1 < 5000 {
+            ssrc.push_str(&format!("@copy struct S{i} {{ f: S{} }}\n", i + 1));
+        } else {
+            ssrc.push_str(&format!("@copy struct S{i} {{ f: i64 }}\n"));
+        }
+    }
+    // 5,000-deep valid field projection chain on S0!
+    let mut chain = String::from("x");
+    for _ in 0..5000 {
+        chain.push_str(".f");
+    }
+    ssrc.push_str(&format!("fn get_leaf(x: S0) -> i64 {{ {chain} }}\nfn main() -> i64 {{ 0 }}\n"));
+    let f2 = dir.write_file("deep_structs.whit", &ssrc);
+    let r2 = run_whit(&["check", f2.to_str().unwrap(), "--json"]);
+    assert_eq!(r2.code, 0, "stderr: {} stdout: {}", r2.stderr, r2.stdout);
+    let d2 = must_parse_json(&r2.stdout);
+    assert_eq!(d2.get("ok").and_then(JsonVal::as_bool), Some(true));
+
+    // 3. 5,000-deep invalid method chain -> clean JSON diagnostic, no crash!
+    let mut mchain = String::from("x");
+    for _ in 0..5000 {
+        mchain.push_str(".bad()");
+    }
+    let f3 = dir.write_file(
+        "deep_methods.whit",
+        &format!("fn main() {{ let x = 1; {mchain}; }}\n"),
+    );
+    let r3 = run_whit(&["check", f3.to_str().unwrap(), "--json"]);
+    assert_eq!(r3.code, 1);
+    let d3 = must_parse_json(&r3.stdout);
+    assert_eq!(d3.get("ok").and_then(JsonVal::as_bool), Some(false));
+}
+
+#[test]
+fn e2e_cli_audit_h4_m1_r_sentinel_collision_and_long_temp_safety() {
+    let dir = TestDir::new();
+    let trap_src = dir.write_file("div0.whit", "fn main() -> i64 { let z = 0; 1 / z }\n");
+    let exe = env!("CARGO_BIN_EXE_whit");
+
+    // Pre-create a sentinel directory and file inside an isolated TEMP dir to ensure whit
+    // never deletes foreign files and never misclassifies a real trap as normal return.
+    let fake_tmp = dir.path.join("isolated_temp");
+    fs::create_dir_all(&fake_tmp).unwrap();
+    let bystander = fake_tmp.join("bystander.txt");
+    fs::write(&bystander, "do not delete").unwrap();
+
+    let out = Command::new(exe)
+        .args(["run", trap_src.to_str().unwrap(), "--engine", "native", "--json"])
+        .env("TEMP", &fake_tmp)
+        .env("TMP", &fake_tmp)
+        .output()
+        .expect("failed to spawn whit");
+    assert_eq!(out.status.code(), Some(101));
+    let doc = must_parse_json(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(doc.get("trapped").and_then(JsonVal::as_i128), Some(101));
+    assert_eq!(fs::read_to_string(&bystander).unwrap(), "do not delete");
+}

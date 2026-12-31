@@ -259,3 +259,41 @@ fn excessive_paren_nesting_reports_e0095() {
     let errs = parse(&toks).unwrap_err();
     assert!(errs.iter().any(|d| d.code == "E0095"));
 }
+
+#[test]
+fn spec_m3_r_parens_newline_before_call_method_and_struct_lit() {
+    let prog = parse_ok(
+        r#"
+struct P { a: i64 }
+fn f() -> i64 { 1 }
+fn main(io: Stdio) {
+    let a = (f
+        ())
+    let b = (P
+        { a: 1 })
+    (io.println
+        ("hi"))
+}
+"#,
+    );
+    assert_eq!(prog.items.len(), 3);
+}
+
+#[test]
+fn h1_r_mixed_unary_and_parens_hits_unified_depth_limit() {
+    let mut expr = String::new();
+    for _ in 0..24 {
+        for _ in 0..64 {
+            expr.push('-');
+        }
+        expr.push('(');
+    }
+    expr.push('1');
+    for _ in 0..24 {
+        expr.push(')');
+    }
+    let src = format!("fn main() -> i64 {{ {expr} }}");
+    let toks = lex(&src).unwrap();
+    let errs = parse(&toks).unwrap_err();
+    assert!(errs.iter().any(|d| d.code == "E0095"));
+}

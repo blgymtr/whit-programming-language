@@ -589,23 +589,45 @@ impl<'a> FnLower<'a> {
                     self.read(addr, e.ty)
                 }
             },
-            TExprKind::Field { base, offset } => {
-                let Val::Mem(base) = self.expr(base) else {
+            TExprKind::Field { .. } => {
+                // Iteratively unwind nested field projections so 5,000-deep struct chains use O(1) stack.
+                let mut offsets = Vec::new();
+                let mut cur = e;
+                while let TExprKind::Field { base, offset } = &cur.kind {
+                    offsets.push(*offset);
+                    cur = base;
+                }
+                let Val::Mem(mut addr) = self.expr(cur) else {
                     unreachable!("field access on a non-struct")
                 };
-                let addr = self.offset(base, *offset);
+                for off in offsets.into_iter().rev() {
+                    addr = self.offset(addr, off);
+                }
                 self.read(addr, e.ty)
             }
-            TExprKind::Unary { op, expr } => {
-                let val = self.scalar(expr);
-                let op = match op {
-                    UnaryOp::Neg => IrUnaryOp::Neg,
-                    UnaryOp::Not => IrUnaryOp::BoolNot,
-                    UnaryOp::BitNot => IrUnaryOp::BitNot,
-                };
-                let dst = self.reg();
-                self.emit(IrInst::Unary { dst, op, val });
-                Val::Scalar(dst)
+            TExprKind::Unary { .. } => {
+                let mut ops = Vec::new();
+                let mut cur = e;
+                while let TExprKind::Unary { op, expr } = &cur.kind {
+                    ops.push(*op);
+                    cur = expr;
+                }
+                let mut val = self.scalar(cur);
+                for op in ops.into_iter().rev() {
+                    let ir_uop = match op {
+                        UnaryOp::Neg => IrUnaryOp::Neg,
+                        UnaryOp::Not => IrUnaryOp::BoolNot,
+                        UnaryOp::BitNot => IrUnaryOp::BitNot,
+                    };
+                    let dst = self.reg();
+                    self.emit(IrInst::Unary {
+                        dst,
+                        op: ir_uop,
+                        val,
+                    });
+                    val = dst;
+                }
+                Val::Scalar(val)
             }
             TExprKind::Binary { .. } => {
                 // Unwind left-leaning binary chains iteratively so 5,000+ chained ops never

@@ -732,12 +732,10 @@ impl<'a> Parser<'a> {
             };
             let Some(op) = uop else { break };
             let start = self.advance().span;
-            if ops.len() >= MAX_NEST_DEPTH {
-                self.diags.push(Diagnostic::error(
-                    "E0095",
-                    format!("nesting depth limit ({MAX_NEST_DEPTH}) exceeded"),
-                    start,
-                ));
+            if !self.enter_nesting(start) {
+                for _ in 0..ops.len() {
+                    self.leave_nesting();
+                }
                 return None;
             }
             if self.in_parens {
@@ -745,8 +743,12 @@ impl<'a> Parser<'a> {
             }
             ops.push((op, start));
         }
-        let primary = self.parse_primary(allow_struct_lit)?;
-        let mut expr = self.parse_postfix(primary)?;
+        let primary = self.parse_primary(allow_struct_lit);
+        let res = primary.and_then(|p| self.parse_postfix(p));
+        for _ in 0..ops.len() {
+            self.leave_nesting();
+        }
+        let mut expr = res?;
         for (op, start) in ops.into_iter().rev() {
             let span = start.merge(expr.span);
             expr = Expr::new(
@@ -780,6 +782,14 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let sp = self.advance().span;
+                if self.in_parens {
+                    let (next_tok, next_idx) = self.peek_skip_newlines();
+                    if *next_tok == TokenKind::LParen
+                        || (allow_struct_lit && *next_tok == TokenKind::LBrace)
+                    {
+                        self.pos = next_idx;
+                    }
+                }
                 if *self.cur() == TokenKind::LParen {
                     let (args, end) = self.parse_call_args()?;
                     Some(Expr::new(
@@ -954,6 +964,12 @@ impl<'a> Parser<'a> {
             }
             let (member, mspan) =
                 self.expect_ident("E0091", "expected field or method name after `.`")?;
+            if self.in_parens {
+                let (next_tok, next_idx) = self.peek_skip_newlines();
+                if *next_tok == TokenKind::LParen {
+                    self.pos = next_idx;
+                }
+            }
             if *self.cur() == TokenKind::LParen {
                 let (args, end) = self.parse_call_args()?;
                 let span = expr.span.merge(end);

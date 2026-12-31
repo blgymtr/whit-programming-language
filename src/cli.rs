@@ -463,24 +463,112 @@ fn cmd_build(
     0
 }
 
-/// RAII guard for a sentinel file written only on normal return from an `I64`-returning entry
-/// during `whit run --engine native --json`.
+#[cfg(windows)]
+fn try_short_windows_path(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    unsafe extern "system" {
+        fn GetShortPathNameW(long_path: *const u16, short_path: *mut u16, buf_len: u32) -> u32;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buf.truncate(written as usize);
+    Some(PathBuf::from(OsString::from_wide(&buf)))
+}
+
+/// RAII guard for an exclusively created sentinel file written with a unique nonce ONLY on
+/// normal return from an `I64`-returning entry during `whit run --engine native --json`.
+/// Never deletes pre-existing files or directories.
 struct TempFlag {
     path: PathBuf,
+    path_str: String,
+    nonce: String,
 }
 
 impl TempFlag {
-    fn reserve() -> Option<Self> {
+    fn create() -> Result<Self, String> {
         let pid = std::process::id();
-        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("whit_ok_{pid}_{seq}.flag"));
-        let _ = fs::remove_file(&path);
-        let s = path.to_str()?;
-        // Must fit within the SPEC 260 UTF-16 unit limit (including NUL).
-        if s.contains('\0') || s.encode_utf16().count() + 1 > 260 {
-            return None;
+        let raw_dir = std::env::temp_dir();
+        let dir = {
+            let s = raw_dir.to_string_lossy();
+            // Strip Windows extended-length prefix if possible, or fall back to 8.3 short path
+            // so the full sentinel path fits inside SPEC's 260 UTF-16 unit limit.
+            if s.encode_utf16().count() > 210 || s.starts_with(r"\\?\") {
+                #[cfg(windows)]
+                {
+                    try_short_windows_path(&raw_dir)
+                        .filter(|p| {
+                            let ps = p.to_string_lossy();
+                            !ps.starts_with(r"\\?\") && ps.encode_utf16().count() <= 210
+                        })
+                        .unwrap_or(raw_dir)
+                }
+                #[cfg(not(windows))]
+                {
+                    raw_dir
+                }
+            } else {
+                raw_dir
+            }
+        };
+
+        for _ in 0..1024 {
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("whit_ok_{pid}_{seq}.flag"));
+            let Some(path_str) = path.to_str().map(str::to_string) else {
+                return Err("temporary directory path is not valid UTF-8".to_string());
+            };
+            if path_str.contains('\0') || path_str.encode_utf16().count() + 1 > 260 {
+                return Err(format!(
+                    "temporary sentinel path exceeds 260 UTF-16 unit limit (`{path_str}`)"
+                ));
+            }
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    // Close empty exclusively-owned 0-byte file; child overwrites it with `nonce`
+                    // only on normal return.
+                    drop(file);
+                    let nonce = format!("WHIT_OK_{pid}_{seq}");
+                    return Ok(Self {
+                        path,
+                        path_str,
+                        nonce,
+                    });
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Never delete pre-existing files or directories; advance to a fresh slot.
+                    continue;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to reserve sentinel file `{}`: {e}",
+                        path.display()
+                    ));
+                }
+            }
         }
-        Some(Self { path })
+        Err("exhausted unique sentinel file attempts in temporary directory".to_string())
+    }
+
+    fn verify_normal_return(&self) -> bool {
+        match fs::read(&self.path) {
+            Ok(bytes) => bytes == self.nonce.as_bytes(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -490,10 +578,14 @@ impl Drop for TempFlag {
     }
 }
 
-/// Wrap an `I64`-returning entry in a cloned `IrModule` so normal return writes a sentinel file
-/// right before exiting, distinguishing normal return `101` from a real trap `101` without
-/// altering standalone `whit build` output, stdout, stderr, or exit code.
-fn wrap_i64_entry_with_sentinel(module: &IrModule, sentinel_path: &str) -> Option<IrModule> {
+/// Wrap an `I64`-returning entry in a cloned `IrModule` so normal return writes `nonce` into the
+/// exclusively owned sentinel file right before exiting, distinguishing normal return `101` from
+/// a real trap `101` without altering standalone `whit build` output, stdout, stderr, or exit code.
+fn wrap_i64_entry_with_sentinel(
+    module: &IrModule,
+    sentinel_path: &str,
+    nonce: &str,
+) -> Option<IrModule> {
     let old_entry = module.entry?;
     let entry_fn = module.funcs.get(old_entry.0 as usize)?;
     if entry_fn.ret_ty != ScalarTy::I64 || !entry_fn.params.is_empty() {
@@ -501,7 +593,7 @@ fn wrap_i64_entry_with_sentinel(module: &IrModule, sentinel_path: &str) -> Optio
     }
     let mut wrapped = module.clone();
     let path_str = wrapped.intern_str(sentinel_path);
-    let ok_str = wrapped.intern_str("1");
+    let ok_str = wrapped.intern_str(nonce);
     let new_id = FuncId(wrapped.funcs.len() as u32);
     let wrapper = IrFunc {
         id: new_id,
@@ -544,7 +636,7 @@ fn wrap_i64_entry_with_sentinel(module: &IrModule, sentinel_path: &str) -> Optio
                 IrInst::ConstInt {
                     dst: Reg(6),
                     ty: ScalarTy::U64,
-                    value: 1,
+                    value: nonce.len() as u64,
                 },
                 IrInst::Effect(EffectOp::FsWriteStr {
                     prefix_ptr: Reg(1),
@@ -621,18 +713,24 @@ fn cmd_run(sf: &SourceFile, module: &IrModule, engine: Engine, json: bool) -> i3
                 .map(|f| f.ret_ty);
 
             let (flag, run_module_owned) = if json && entry_ret == Some(ScalarTy::I64) {
-                if let Some(f) = TempFlag::reserve() {
-                    let wrapped = f
-                        .path
-                        .to_str()
-                        .and_then(|s| wrap_i64_entry_with_sentinel(module, s));
-                    if wrapped.is_some() {
-                        (Some(f), wrapped)
-                    } else {
-                        (None, None)
+                match TempFlag::create() {
+                    Ok(f) => {
+                        let wrapped = wrap_i64_entry_with_sentinel(module, &f.path_str, &f.nonce);
+                        match wrapped {
+                            Some(w) => (Some(f), Some(w)),
+                            None => {
+                                return emit_single_error(
+                                    sf,
+                                    "E0900",
+                                    "internal error: failed to build native run trap probe",
+                                    true,
+                                );
+                            }
+                        }
                     }
-                } else {
-                    (None, None)
+                    Err(msg) => {
+                        return emit_single_error(sf, "E0403", msg, true);
+                    }
                 }
             } else {
                 (None, None)
@@ -685,7 +783,11 @@ fn cmd_run(sf: &SourceFile, module: &IrModule, engine: Engine, json: bool) -> i3
                 let trapped = if entry_ret == Some(ScalarTy::Unit) {
                     if exit_code != 0 { Some(exit_code) } else { None }
                 } else if let Some(ref f) = flag {
-                    if f.path.exists() { None } else { Some(exit_code) }
+                    if f.verify_normal_return() {
+                        None
+                    } else {
+                        Some(exit_code)
+                    }
                 } else {
                     None
                 };

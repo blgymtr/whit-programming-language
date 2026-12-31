@@ -13,7 +13,7 @@ const MAX_CALL_DEPTH: usize = 4096;
 // Tagged 64-bit pointer layout:
 // - `0`: null pointer
 // - bits [63:62] = `1`: StaticStr { [61:32] str_id (30 bits), [31:0] offset (32 bits) }
-// - bits [63:62] = `2`: SlotHandle { [61:32] handle (30 bits, 1-based), [31:0] offset (32 bits) }
+// - bits [63:62] = `2`: SlotHandle { [61:42] idx (20 bits, 1-based), [41:22] gen (20 bits), [21:0] offset (22 bits) }
 // - bits [63:62] = `3` (or `0` with non-zero payload): invalid pointer
 const TAG_SHIFT: u32 = 62;
 const TAG_STATIC_STR: u64 = 1;
@@ -22,10 +22,16 @@ const TAG_INVALID: u64 = 3;
 const INVALID_PTR: u64 = TAG_INVALID << TAG_SHIFT;
 
 const STR_ID_MASK: u64 = (1 << 30) - 1;
-const HANDLE_MASK: u64 = (1 << 30) - 1;
+const HANDLE_IDX_SHIFT: u32 = 42;
+const HANDLE_GEN_SHIFT: u32 = 22;
+const HANDLE_IDX_MASK: u64 = (1 << 20) - 1;
+const HANDLE_GEN_MASK: u64 = (1 << 20) - 1;
+const SLOT_OFFSET_MASK: u64 = (1 << 22) - 1;
 
 const MAX_STR_ID: u32 = STR_ID_MASK as u32;
-const MAX_SLOT_HANDLES: usize = HANDLE_MASK as usize;
+const MAX_LIVE_HANDLES: usize = HANDLE_IDX_MASK as usize;
+const MAX_HANDLE_GEN: u32 = HANDLE_GEN_MASK as u32;
+const MAX_SLOT_OFFSET: u32 = SLOT_OFFSET_MASK as u32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOutcome {
@@ -141,7 +147,8 @@ enum DecodedPtr {
         offset: u32,
     },
     SlotHandle {
-        handle: u32,
+        idx: u32,
+        generation: u32,
         offset: u32,
     },
     Invalid,
@@ -154,13 +161,26 @@ fn encode_static_str(str_id: u32, offset: u32) -> Result<u64, String> {
     Ok((TAG_STATIC_STR << TAG_SHIFT) | ((str_id as u64) << 32) | (offset as u64))
 }
 
-fn encode_slot_handle(handle: u32, offset: u32) -> Result<u64, String> {
-    if handle == 0 || (handle as usize) > MAX_SLOT_HANDLES {
+fn encode_slot_handle(idx: u32, generation: u32, offset: u32) -> Result<u64, String> {
+    if idx == 0 || (idx as usize) > MAX_LIVE_HANDLES {
         return Err(format!(
-            "slot handle {handle} exceeds pointer encoding limit"
+            "slot handle index {idx} exceeds pointer encoding limit"
         ));
     }
-    Ok((TAG_SLOT_HANDLE << TAG_SHIFT) | ((handle as u64) << 32) | (offset as u64))
+    if generation == 0 || generation > MAX_HANDLE_GEN {
+        return Err(format!(
+            "slot handle generation {generation} exceeds pointer encoding limit"
+        ));
+    }
+    if offset > MAX_SLOT_OFFSET {
+        return Err(format!(
+            "slot offset {offset} exceeds pointer encoding limit"
+        ));
+    }
+    Ok((TAG_SLOT_HANDLE << TAG_SHIFT)
+        | ((idx as u64) << HANDLE_IDX_SHIFT)
+        | ((generation as u64) << HANDLE_GEN_SHIFT)
+        | (offset as u64))
 }
 
 fn decode_ptr(raw: u64) -> DecodedPtr {
@@ -173,17 +193,23 @@ fn decode_ptr(raw: u64) -> DecodedPtr {
             offset: (raw & 0xFFFF_FFFF) as u32,
         },
         TAG_SLOT_HANDLE => DecodedPtr::SlotHandle {
-            handle: ((raw >> 32) & HANDLE_MASK) as u32,
-            offset: (raw & 0xFFFF_FFFF) as u32,
+            idx: ((raw >> HANDLE_IDX_SHIFT) & HANDLE_IDX_MASK) as u32,
+            generation: ((raw >> HANDLE_GEN_SHIFT) & HANDLE_GEN_MASK) as u32,
+            offset: (raw & SLOT_OFFSET_MASK) as u32,
         },
         _ => DecodedPtr::Invalid,
     }
 }
 
+struct HandleEntry {
+    generation: u32,
+    live: Option<(u64, u32)>,
+}
+
 struct SlotStorage {
     size_bytes: u32,
     words: Vec<Option<u64>>,
-    handle: Option<u32>,
+    handle: Option<(u32, u32)>,
 }
 
 struct Frame {
@@ -193,6 +219,8 @@ struct Frame {
     ip: usize,
     regs: Vec<Option<(ScalarTy, u64)>>,
     slots: Vec<SlotStorage>,
+    /// 1-based handle table indices owned by this frame; reclaimed on frame return with bumped gen.
+    owned_handles: Vec<u32>,
     return_dst: Option<Reg>,
 }
 
@@ -211,9 +239,10 @@ struct Vm<'a> {
     module: &'a IrModule,
     frames: Vec<Frame>,
     next_frame_id: u64,
-    /// Dynamic 1-based handle table mapping `handle - 1` -> `(frame_id, slot_id)`.
-    /// Eliminates fixed bit-width slot/frame caps while preserving strict dead-frame checks.
-    handles: Vec<(u64, u32)>,
+    /// Generational handle table (`idx - 1` -> `HandleEntry`). Reclaimed when frames return
+    /// so long-running call loops stay O(live slots) memory while never aliasing dead frames.
+    handles: Vec<HandleEntry>,
+    free_handles: Vec<u32>,
     stdout_bytes: Vec<u8>,
     stderr_bytes: Vec<u8>,
     output_events: Vec<(bool, Vec<u8>)>,
@@ -226,9 +255,23 @@ impl<'a> Vm<'a> {
             frames: Vec::new(),
             next_frame_id: 1,
             handles: Vec::new(),
+            free_handles: Vec::new(),
             stdout_bytes: Vec::new(),
             stderr_bytes: Vec::new(),
             output_events: Vec::new(),
+        }
+    }
+
+    fn reclaim_frame_handles(&mut self, owned: &[u32]) {
+        for &idx in owned {
+            if let Some(entry) = self.handles.get_mut((idx - 1) as usize) {
+                entry.live = None;
+                if entry.generation < MAX_HANDLE_GEN {
+                    entry.generation += 1;
+                    self.free_handles.push(idx);
+                }
+                // If generation reached MAX_HANDLE_GEN, retire the slot permanently so ABA cannot occur.
+            }
         }
     }
 
@@ -403,6 +446,7 @@ impl<'a> Vm<'a> {
             ip: 0,
             regs,
             slots,
+            owned_handles: Vec::new(),
             return_dst,
         });
         Ok(())
@@ -480,14 +524,22 @@ impl<'a> Vm<'a> {
         Some(&mut self.frames[idx])
     }
 
-    fn resolve_handle(&self, handle: u32, op_name: &str) -> Result<(u64, u32), String> {
-        if handle == 0 {
+    fn resolve_handle(&self, idx: u32, generation: u32, op_name: &str) -> Result<(u64, u32), String> {
+        if idx == 0 {
             return Err(format!("{op_name}: invalid slot handle 0"));
         }
-        self.handles
-            .get((handle - 1) as usize)
-            .copied()
-            .ok_or_else(|| format!("{op_name}: unknown slot handle #{handle}"))
+        let Some(entry) = self.handles.get((idx - 1) as usize) else {
+            return Err(format!("{op_name}: unknown slot handle #{idx}"));
+        };
+        if entry.generation != generation {
+            return Err(format!(
+                "{op_name}: access to dead frame handle #{idx} (stale generation {generation} != {})",
+                entry.generation
+            ));
+        }
+        entry.live.ok_or_else(|| {
+            format!("{op_name}: access to dead frame handle #{idx}")
+        })
     }
 
     fn validate_slot_access<'f>(
@@ -553,8 +605,12 @@ impl<'a> Vm<'a> {
         op_name: &str,
     ) -> Result<(u64, u32, u32), String> {
         match decode_ptr(addr) {
-            DecodedPtr::SlotHandle { handle, offset } => {
-                let (frame_id, slot_id) = self.resolve_handle(handle, op_name)?;
+            DecodedPtr::SlotHandle {
+                idx,
+                generation,
+                offset,
+            } => {
+                let (frame_id, slot_id) = self.resolve_handle(idx, generation, op_name)?;
                 if self.find_frame(frame_id).is_none() {
                     return Err(format!(
                         "{op_name}: access to dead or unknown frame #{frame_id}"
@@ -676,8 +732,12 @@ impl<'a> Vm<'a> {
                 }
                 Ok(bytes[start..end].to_vec())
             }
-            DecodedPtr::SlotHandle { handle, offset } => {
-                let (frame_id, slot_id) = self.resolve_handle(handle, "byte read")?;
+            DecodedPtr::SlotHandle {
+                idx,
+                generation,
+                offset,
+            } => {
+                let (frame_id, slot_id) = self.resolve_handle(idx, generation, "byte read")?;
                 let frame = self.find_frame(frame_id).ok_or_else(|| {
                     format!("byte read from dead or unknown frame #{frame_id}")
                 })?;
@@ -753,20 +813,33 @@ impl<'a> Vm<'a> {
                     )));
                 }
                 let frame_id = self.frames[frame_idx].frame_id;
-                let handle = if let Some(h) = self.frames[frame_idx].slots[slot.0 as usize].handle {
-                    h
-                } else {
-                    if self.handles.len() >= MAX_SLOT_HANDLES {
-                        return Err(StepError::Internal(
-                            "slot handle table exhausted interpreter address space".to_string(),
-                        ));
-                    }
-                    self.handles.push((frame_id, slot.0));
-                    let h = self.handles.len() as u32;
-                    self.frames[frame_idx].slots[slot.0 as usize].handle = Some(h);
-                    h
-                };
-                let ptr = encode_slot_handle(handle, 0)?;
+                let (idx, generation) =
+                    if let Some(pair) = self.frames[frame_idx].slots[slot.0 as usize].handle {
+                        pair
+                    } else {
+                        let (idx, generation) = if let Some(recycled_idx) = self.free_handles.pop() {
+                            let entry = &mut self.handles[(recycled_idx - 1) as usize];
+                            entry.live = Some((frame_id, slot.0));
+                            (recycled_idx, entry.generation)
+                        } else {
+                            if self.handles.len() >= MAX_LIVE_HANDLES {
+                                return Err(StepError::Internal(
+                                    "slot handle table exhausted live interpreter capacity"
+                                        .to_string(),
+                                ));
+                            }
+                            self.handles.push(HandleEntry {
+                                generation: 1,
+                                live: Some((frame_id, slot.0)),
+                            });
+                            (self.handles.len() as u32, 1)
+                        };
+                        self.frames[frame_idx].slots[slot.0 as usize].handle =
+                            Some((idx, generation));
+                        self.frames[frame_idx].owned_handles.push(idx);
+                        (idx, generation)
+                    };
+                let ptr = encode_slot_handle(idx, generation, 0)?;
                 self.write_reg(*dst, ScalarTy::Ptr, ptr)?;
             }
             IrInst::PtrOffset {
@@ -789,12 +862,16 @@ impl<'a> Vm<'a> {
                             None => INVALID_PTR,
                         }
                     }
-                    DecodedPtr::SlotHandle { handle, offset } => {
-                        match offset.checked_add(*offset_bytes) {
-                            Some(new_off) => encode_slot_handle(handle, new_off)?,
-                            None => INVALID_PTR,
+                    DecodedPtr::SlotHandle {
+                        idx,
+                        generation,
+                        offset,
+                    } => match offset.checked_add(*offset_bytes) {
+                        Some(new_off) if new_off <= MAX_SLOT_OFFSET => {
+                            encode_slot_handle(idx, generation, new_off)?
                         }
-                    }
+                        _ => INVALID_PTR,
+                    },
                     DecodedPtr::Invalid => INVALID_PTR,
                 };
                 self.write_reg(*dst, ScalarTy::Ptr, new_ptr)?;
@@ -995,6 +1072,7 @@ impl<'a> Vm<'a> {
                     }
                 };
                 let popped = self.frames.pop().expect("active frame popped on return");
+                self.reclaim_frame_handles(&popped.owned_handles);
                 if self.frames.is_empty() {
                     return Ok(Some((func.ret_ty, ret_val)));
                 }

@@ -441,40 +441,68 @@ impl Checker {
     }
 
     /// Compute offsets and size of struct `id` after those of the structs it contains.
-    fn layout(&mut self, id: StructId, decls: &[&StructDecl], state: &mut [Layout]) {
-        if state[id] != Layout::Todo {
+    fn layout(&mut self, root_id: StructId, decls: &[&StructDecl], state: &mut [Layout]) {
+        // Explicit iterative DFS so arbitrarily deep reverse-ordered struct dependency chains
+        // never overflow the compiler stack.
+        if state[root_id] != Layout::Todo {
             return;
         }
-        state[id] = Layout::Active;
-        let mut size = 0u64;
-        for i in 0..self.out.structs[id].fields.len() {
-            let ty = self.out.structs[id].fields[i].ty;
-            if let Ty::Struct(inner) = ty {
-                if state[inner] == Layout::Active {
-                    self.error(
-                        "E0118",
-                        format!("struct `{}` contains itself", self.out.structs[inner].name),
-                        decls[id].fields.get(i).map_or(decls[id].span, |f| f.span),
-                    );
-                    self.out.structs[id].fields[i].ty = Ty::Error;
-                    continue;
+        state[root_id] = Layout::Active;
+        let mut stack: Vec<(StructId, usize, u64)> = vec![(root_id, 0, 0)];
+
+        while let Some((id, i, mut size)) = stack.pop() {
+            let field_count = self.out.structs[id].fields.len();
+            let mut paused = false;
+            let mut idx = i;
+            while idx < field_count {
+                let ty = self.out.structs[id].fields[idx].ty;
+                if let Ty::Struct(inner) = ty {
+                    match state[inner] {
+                        Layout::Active => {
+                            self.error(
+                                "E0118",
+                                format!(
+                                    "struct `{}` contains itself",
+                                    self.out.structs[inner].name
+                                ),
+                                decls[id].fields.get(idx).map_or(decls[id].span, |f| f.span),
+                            );
+                            self.out.structs[id].fields[idx].ty = Ty::Error;
+                            idx += 1;
+                            continue;
+                        }
+                        Layout::Todo => {
+                            // Resume this struct at `idx` after `inner` completes.
+                            stack.push((id, idx, size));
+                            state[inner] = Layout::Active;
+                            stack.push((inner, 0, 0));
+                            paused = true;
+                            break;
+                        }
+                        Layout::Done => {}
+                    }
                 }
-                self.layout(inner, decls, state);
+                self.out.structs[id].fields[idx].offset = size as u32;
+                size += u64::from(self.out.size_of(ty));
+                if size > MAX_STRUCT_SIZE {
+                    self.error(
+                        "E0120",
+                        format!(
+                            "struct `{}` is larger than {MAX_STRUCT_SIZE} bytes",
+                            decls[id].name
+                        ),
+                        decls[id].span,
+                    );
+                    size = 8; // Reported once; keeps structs containing this one quiet.
+                    break;
+                }
+                idx += 1;
             }
-            self.out.structs[id].fields[i].offset = size as u32;
-            size += u64::from(self.out.size_of(ty));
-            if size > MAX_STRUCT_SIZE {
-                self.error(
-                    "E0120",
-                    format!("struct `{}` is larger than {MAX_STRUCT_SIZE} bytes", decls[id].name),
-                    decls[id].span,
-                );
-                size = 8; // Reported once; keeps structs containing this one quiet.
-                break;
+            if !paused {
+                self.out.structs[id].size = size.max(8) as u32;
+                state[id] = Layout::Done;
             }
         }
-        self.out.structs[id].size = size.max(8) as u32;
-        state[id] = Layout::Done;
     }
 
     fn collect_signatures(&mut self, program: &Program) {
@@ -1227,24 +1255,12 @@ impl<'c> FnChecker<'c> {
                 }
                 (ty, TExprKind::Local(local))
             }
-            ExprKind::FieldAccess { base, field } => {
-                let base = self.check_expr(base, None, Use::Read);
-                let t = self.field(base, field, e.span);
-                if how == Use::Consume && !self.cx.is_copy(t.ty) {
-                    let msg = format!("cannot move field `{field}` out of its struct");
-                    let hint = "move the whole struct, or make the field's type `@copy`";
-                    self.cx.error_hint("E0208", msg, e.span, hint);
-                }
-                return t;
+            ExprKind::FieldAccess { .. } | ExprKind::MethodCall { .. } => {
+                return self.check_postfix_chain(e, how);
             }
             ExprKind::Unary { op, expr } => return self.check_unary(*op, expr, hint),
             ExprKind::Binary { op, lhs, rhs } => return self.check_binary(*op, lhs, rhs, hint),
             ExprKind::Call { callee, args } => return self.check_call(callee, args, e.span),
-            ExprKind::MethodCall {
-                receiver,
-                method,
-                args,
-            } => return self.check_method(receiver, method, args, e.span),
             ExprKind::StructLit { name, fields } => {
                 return self.check_struct_lit(name, fields, e.span);
             }
@@ -1830,18 +1846,68 @@ impl<'c> FnChecker<'c> {
         Some(out)
     }
 
-    fn check_method(
-        &mut self,
-        receiver: &Expr,
-        method: &str,
-        args: &[CallArg],
-        span: Span,
-    ) -> TExpr {
-        let start = self.begin_call();
-        let recv = self.check_expr(receiver, None, Use::Read);
-        let result = self.check_method_args(recv, method, args, span);
-        self.end_call(start);
-        result
+    fn check_postfix_chain(&mut self, root_expr: &Expr, how: Use) -> TExpr {
+        // Iteratively unwind any chain of `.field` and `.method(...)` expressions so 5,000+ deep
+        // field or method chains run in O(1) call-stack depth.
+        enum Step<'a> {
+            Field(&'a str, Span),
+            Method(&'a str, &'a [CallArg], Span),
+        }
+
+        let mut steps = Vec::new();
+        let mut cur = root_expr;
+        loop {
+            match &cur.kind {
+                ExprKind::FieldAccess { base, field } => {
+                    steps.push(Step::Field(field.as_str(), cur.span));
+                    cur = base;
+                }
+                ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    steps.push(Step::Method(method.as_str(), args.as_slice(), cur.span));
+                    cur = receiver;
+                }
+                _ => break,
+            }
+        }
+        // `steps` is outermost-first; start call scopes outermost-first so `begin_call`/`end_call`
+        // nesting matches the exact call tree.
+        let mut call_starts = Vec::new();
+        for s in &steps {
+            if matches!(s, Step::Method(..)) {
+                call_starts.push(self.begin_call());
+            }
+        }
+
+        let mut acc = self.check_expr(cur, None, Use::Read);
+        let mut last_field: Option<(&str, Span)> = None;
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Field(name, span) => {
+                    acc = self.field(acc, name, span);
+                    last_field = Some((name, span));
+                }
+                Step::Method(method, args, span) => {
+                    acc = self.check_method_args(acc, method, args, span);
+                    let start = call_starts.pop().expect("matched begin_call");
+                    self.end_call(start);
+                    last_field = None;
+                }
+            }
+        }
+
+        if let Some((field, span)) = last_field
+            && how == Use::Consume
+            && !self.cx.is_copy(acc.ty)
+        {
+            let msg = format!("cannot move field `{field}` out of its struct");
+            let hint = "move the whole struct, or make the field's type `@copy`";
+            self.cx.error_hint("E0208", msg, span, hint);
+        }
+        acc
     }
 
     fn check_method_args(

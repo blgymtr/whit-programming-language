@@ -1919,3 +1919,26 @@ fn diff_audit_l1_invalid_utf8_ir_slice_raw_bytes() {
     assert_eq!(interp_out.stdout_bytes, vec![0x9F]);
     assert_ir_matches_native("audit_l1_raw_utf8_slice", &m, false, false, None, Some(0));
 }
+
+#[test]
+fn diff_audit_m4_handle_table_reclaimed_across_many_calls() {
+    let src = r#"
+fn bump(x: i64) -> i64 {
+    let mut y = x
+    y += 1
+    y
+}
+
+fn main() -> i64 {
+    let mut acc = 0
+    for i in 0..200000 {
+        acc = bump(i)
+    }
+    acc & 255
+}
+"#;
+    let module = whit::compile_to_ir(src).expect("loop program should compile");
+    let out = whit::interp::run_entry(&module);
+    assert_eq!(out.internal_error, None);
+    assert_eq!(out.exit_code, 200000 & 255);
+}
